@@ -1,3 +1,7 @@
+.app-toolbar { padding: 7px 12px; background-color: alpha(currentColor, 0.035); }
+.app-name { font-weight: bold; }
+.mode-tabs button { padding: 5px 16px; }
+.name-action { padding: 1px 3px; }
 .workspace { padding: 18px 20px 12px; }
 .source-pane { background-color: alpha(currentColor, 0.035); padding: 16px 10px 12px; }
 .source-pane > .heading { margin: 0 8px 4px; }

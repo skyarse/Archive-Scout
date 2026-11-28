@@ -452,6 +452,9 @@ impl SpaceView {
         let busy = self.busy.borrow().is_some();
         self.start.set_sensitive(has_source && !busy);
         self.filter.set_sensitive(has_source);
+        self.prev.set_visible(false);
+        self.next.set_visible(false);
+        self.page_label.set_visible(false);
         self.prev.set_sensitive(false);
         self.next.set_sensitive(false);
         self.scanned.set_text("—");
@@ -598,6 +601,10 @@ impl SpaceView {
             } else {
                 "В снимке нет совпадений. Попробуйте другую часть имени."
             });
+        let paged = page > 0 || rows.len() > store::PAGE_SIZE;
+        self.prev.set_visible(paged);
+        self.next.set_visible(paged);
+        self.page_label.set_visible(paged);
         self.prev.set_sensitive(page > 0);
         self.next.set_sensitive(rows.len() > store::PAGE_SIZE);
         if !rows.is_empty() || page > 0 {
@@ -627,6 +634,7 @@ impl SpaceView {
             if row.directory {
                 let button = gtk::Button::builder().child(&label).hexpand(true).build();
                 button.add_css_class("flat");
+                button.add_css_class("name-action");
                 let path = row.path.clone();
                 button.connect_clicked(glib::clone!(
                     #[weak(rename_to = ui)]
@@ -640,8 +648,12 @@ impl SpaceView {
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
             {
-                let open = gtk::Button::builder().child(&label).hexpand(true).build();
+                let link = horizontal(6);
+                link.append(&label);
+                link.append(&gtk::Image::from_icon_name("go-next-symbolic"));
+                let open = gtk::Button::builder().child(&link).hexpand(true).build();
                 open.add_css_class("flat");
+                open.add_css_class("name-action");
                 open.set_tooltip_text(Some("Посмотреть содержимое ZIP"));
                 let path = source.path.join(&row.path);
                 open.connect_clicked(glib::clone!(
@@ -704,7 +716,7 @@ impl SpaceView {
                 }
             }
             line.append(&change);
-            let show = icon_button("folder-open-symbolic", "Показать в Dolphin");
+            let show = icon_button("folder-symbolic", "Показать в Dolphin");
             show.add_css_class("flat");
             show.set_tooltip_text(Some(
                 "Показать в Dolphin. Для исчезнувшего элемента откроется ближайшая папка.",

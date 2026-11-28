@@ -2,7 +2,7 @@
 
 Archive Scout ищет файлы внутри ZIP на нескольких дисках. В ветке разработки также доступны снимки дискового пространства из «Куда делось место?». Обе вкладки используют один список папок и дисков.
 
-![Поиск в стабильной версии 0.1.0](docs/archive-scout.png)
+Снимки обоих экранов доступны в артефакте **archive-scout-previews** после [проверки интерфейса под Wayland](https://github.com/skyarse/Archive-Scout/actions/workflows/checks.yml?query=branch%3Adev).
 
 ## Установка
 

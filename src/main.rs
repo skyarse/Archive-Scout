@@ -1076,14 +1076,13 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
         .default_width(1080)
         .default_height(710)
         .build();
-    let header = gtk::HeaderBar::new();
     let pages = gtk::Stack::new();
     pages.set_hexpand(true);
     pages.set_hhomogeneous(false);
     pages.set_vhomogeneous(false);
     let switcher = gtk::StackSwitcher::new();
     switcher.set_stack(Some(&pages));
-    header.set_title_widget(Some(&switcher));
+    switcher.add_css_class("mode-tabs");
     let sidebar_toggle = gtk::ToggleButton::builder()
         .icon_name("sidebar-show-symbolic")
         .active(true)
@@ -1092,8 +1091,29 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
     sidebar_toggle.update_property(&[gtk::accessible::Property::Label(
         "Показать или скрыть источники",
     )]);
-    header.pack_start(&sidebar_toggle);
-    window.set_titlebar(Some(&header));
+    let brand = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    brand.append(&sidebar_toggle);
+    let icon_data = glib::Bytes::from_static(include_bytes!(
+        "../packaging/io.github.skyarse.ArchiveSearch.svg"
+    ));
+    let icon_stream = gio::MemoryInputStream::from_bytes(&icon_data);
+    if let Ok(logo) = gtk::gdk_pixbuf::Pixbuf::from_stream_at_scale(
+        &icon_stream,
+        24,
+        24,
+        true,
+        gio::Cancellable::NONE,
+    ) {
+        brand.append(&gtk::Image::from_pixbuf(Some(&logo)));
+    }
+    brand.append(&label(TITLE, Some("app-name")));
+    let toolbar = gtk::CenterBox::new();
+    toolbar.add_css_class("app-toolbar");
+    toolbar.set_start_widget(Some(&brand));
+    toolbar.set_center_widget(Some(&switcher));
+    let shell = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    shell.append(&toolbar);
+    shell.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     let style = gtk::CssProvider::new();
     style.load_from_data(include_str!("style.css"));
     gtk::style_context_add_provider_for_display(
@@ -1222,7 +1242,9 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
     pages.add_titled(&space.body, Some("space"), "Место на диске");
     outer.append(&pages);
     sidebar_toggle.connect_toggled(move |toggle| sidebar.set_visible(toggle.is_active()));
-    window.set_child(Some(&outer));
+    outer.set_vexpand(true);
+    shell.append(&outer);
+    window.set_child(Some(&shell));
 
     let app = Rc::new(App {
         window,
@@ -1584,6 +1606,7 @@ mod tests {
         assert!(app.empty_add.get_visible());
         assert!(!app.result_actions.get_visible());
 
+        wait_until(|| widget(&app.window, |tabs: &gtk::StackSwitcher| tabs.is_mapped()).is_some());
         let fixture = tempfile::tempdir()?;
         let folder = fixture.path().join("Проекты");
         fs::create_dir(&folder)?;
