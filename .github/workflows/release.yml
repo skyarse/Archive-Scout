@@ -111,6 +111,10 @@ jobs:
           with sqlite3.connect(db) as con:
               assert con.execute("SELECT path FROM entries").fetchall() == [("Папка/Отчёт.pdf",)]
           PYTEST
+      - name: Select a source with the KDE file picker
+        run: |
+          sudo apt-get install -y --no-install-recommends xdg-desktop-portal xdg-desktop-portal-kde xdotool
+          bash tests/kde-folder-picker.sh dist-appimage/Archive-Scout-x86_64.AppImage
       - name: Save checked AppImage
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:

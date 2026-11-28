@@ -823,6 +823,80 @@ fn show_archive(app: &Rc<App>) {
     });
 }
 
+fn add_folder(app: &Rc<App>) {
+    let chooser = gtk::FileDialog::builder()
+        .title("Выбрать папку")
+        .accept_label("Выбрать")
+        .modal(true)
+        .build();
+    let parent = app.window.clone();
+    let app = Rc::downgrade(app);
+    glib::spawn_future_local(async move {
+        let selection = chooser.select_folder_future(Some(&parent)).await;
+        let Some(app) = app.upgrade() else { return };
+        let result: Result<()> = async {
+            let file = match selection {
+                Ok(file) => file,
+                Err(error)
+                    if error.matches(gtk::DialogError::Dismissed)
+                        || error.matches(gtk::DialogError::Cancelled) =>
+                {
+                    return Ok(());
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let path = file
+                .path()
+                .context("Выберите локальную папку или точку монтирования сетевого диска.")?;
+            let path = picker_path(&path).await?;
+            app.add_path(archive_search::text_path(&path)?)
+        }
+        .await;
+        if let Err(error) = result {
+            app.failure(
+                "Не удалось добавить папку",
+                format!("{error:#}. Путь можно указать через кнопку рядом с «Добавить…»."),
+            );
+        }
+    });
+}
+
+async fn picker_path(path: &Path) -> Result<PathBuf> {
+    let docs = glib::user_runtime_dir().join("doc");
+    let Ok(relative) = path.strip_prefix(docs) else {
+        return Ok(archive_search::disk::selected_path(path));
+    };
+    let mut parts = relative.iter();
+    let id = parts
+        .next()
+        .and_then(|p| p.to_str())
+        .context("Выберите папку на диске")?;
+    parts
+        .next()
+        .context("Не удалось определить выбранную папку")?;
+    let bus = gio::bus_get_future(gio::BusType::Session).await?;
+    let reply = bus
+        .call_future(
+            Some("org.freedesktop.portal.Documents"),
+            "/org/freedesktop/portal/documents",
+            "org.freedesktop.portal.Documents",
+            "GetHostPaths",
+            Some(&(vec![id],).to_variant()),
+            None,
+            gio::DBusCallFlags::NONE,
+            5000,
+        )
+        .await?;
+    let paths = reply.child_get::<HashMap<String, Vec<u8>>>(0);
+    let bytes = paths.get(id).context("Портал не вернул путь на диске")?;
+    use std::os::unix::ffi::OsStrExt;
+    let base = Path::new(std::ffi::OsStr::from_bytes(
+        bytes.strip_suffix(&[0]).unwrap_or(bytes),
+    ));
+    anyhow::ensure!(base.is_absolute(), "Не удалось определить путь на диске");
+    Ok(base.join(parts.as_path()))
+}
+
 fn source_dialog(app: &Rc<App>) {
     let dialog = gtk::Dialog::builder()
         .title("Добавить источник")
@@ -851,9 +925,7 @@ fn source_dialog(app: &Rc<App>) {
         .hexpand(true)
         .activates_default(true)
         .build();
-    let browse = button("Выбрать…", None);
     path_row.append(&entry);
-    path_row.append(&browse);
     content.append(&path_row);
 
     if let Ok(disks) = archive_search::disk::disks() {
@@ -879,58 +951,6 @@ fn source_dialog(app: &Rc<App>) {
             content.append(&mounts);
         }
     }
-    browse.connect_clicked({
-        let dialog = dialog.clone();
-        let entry = entry.clone();
-        move |_| {
-            let chooser = gtk::FileChooserDialog::new(
-                Some("Выбрать папку"),
-                Some(&dialog),
-                gtk::FileChooserAction::SelectFolder,
-                &[
-                    ("Отмена", gtk::ResponseType::Cancel),
-                    ("Выбрать", gtk::ResponseType::Accept),
-                ],
-            );
-            let prefix = archive_search::filesystem_root();
-            let home = glib::home_dir();
-            let initial = match &prefix {
-                Some(prefix) => prefix.join(home.strip_prefix("/").unwrap_or(&home)),
-                None => home,
-            };
-            let _ = chooser.set_current_folder(Some(&gio::File::for_path(initial)));
-            chooser.connect_response({
-                let entry = entry.clone();
-                move |chooser, response| {
-                    if response == gtk::ResponseType::Accept {
-                        if let Some(path) = chooser.file().and_then(|file| file.path()) {
-                            let path = if let Some(prefix) = &prefix {
-                                path.strip_prefix(prefix)
-                                    .ok()
-                                    .map(|path| Path::new("/").join(path))
-                            } else {
-                                Some(path)
-                            };
-                            if let Some(path) =
-                                path.and_then(|path| path.into_os_string().into_string().ok())
-                            {
-                                entry.set_text(&path);
-                            } else {
-                                alert(
-                                    &chooser.clone().upcast::<gtk::Window>(),
-                                    "Выберите папку на диске",
-                                    "Для смонтированной папки можно ввести абсолютный путь.",
-                                );
-                                return;
-                            }
-                        }
-                    }
-                    chooser.close();
-                }
-            });
-            chooser.present();
-        }
-    });
     dialog.connect_response({
         let app = Rc::clone(app);
         let entry = entry.clone();
@@ -1136,6 +1156,12 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
     )]);
     remove.set_sensitive(false);
     source_actions.append(&add);
+    let by_path = gtk::Button::from_icon_name("edit-symbolic");
+    by_path.set_tooltip_text(Some("Ввести путь или выбрать смонтированный диск"));
+    by_path.update_property(&[gtk::accessible::Property::Label(
+        "Ввести путь или выбрать диск",
+    )]);
+    source_actions.append(&by_path);
     source_actions.append(&remove);
     sidebar.append(&source_actions);
 
@@ -1318,6 +1344,12 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
     keys.connect_key_pressed({
         let app = Rc::downgrade(&app);
         move |_, key, _, state| {
+            if key == gtk::gdk::Key::o && state.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+                if let Some(app) = app.upgrade().filter(|app| app.source_list.is_sensitive()) {
+                    add_folder(&app);
+                    return glib::Propagation::Stop;
+                }
+            }
             if key == gtk::gdk::Key::f && state.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
                 if let Some(app) = app.upgrade() {
                     if app.pages.visible_child_name().as_deref() == Some("space") {
@@ -1333,11 +1365,19 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
     });
     app.window.add_controller(keys);
     app.update_actions();
-    add.connect_clicked({
+    by_path.connect_clicked({
         let app = Rc::downgrade(&app);
         move |_| {
             if let Some(app) = app.upgrade() {
                 source_dialog(&app);
+            }
+        }
+    });
+    add.connect_clicked({
+        let app = Rc::downgrade(&app);
+        move |_| {
+            if let Some(app) = app.upgrade() {
+                add_folder(&app);
             }
         }
     });

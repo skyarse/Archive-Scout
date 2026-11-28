@@ -9,7 +9,7 @@ rust-version = "1.85"
 
 [dependencies]
 anyhow = "1"
-gtk = { package = "gtk4", version = "0.10" }
+gtk = { package = "gtk4", version = "0.10", features = ["v4_10"] }
 rusqlite = { version = "0.37", features = ["bundled", "functions"] }
 libc = "0.2"
 tempfile = "3"
