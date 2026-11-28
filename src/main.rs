@@ -1011,6 +1011,7 @@ fn save_dialog(app: &Rc<App>) {
 fn result_column(view: &gtk::ColumnView, title: &str, file: bool) {
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(|_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().expect("list item");
         let cell = gtk::Box::new(gtk::Orientation::Vertical, 2);
         cell.add_css_class("result-cell");
         for class in ["heading", "dim-label"] {
@@ -1022,6 +1023,7 @@ fn result_column(view: &gtk::ColumnView, title: &str, file: bool) {
         item.set_child(Some(&cell));
     });
     factory.connect_bind(move |_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().expect("list item");
         let boxed = item
             .item()
             .and_downcast::<glib::BoxedAnyObject>()
