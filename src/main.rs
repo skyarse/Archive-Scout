@@ -1084,7 +1084,7 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
     switcher.set_stack(Some(&pages));
     switcher.add_css_class("mode-tabs");
     let sidebar_toggle = gtk::ToggleButton::builder()
-        .icon_name("sidebar-show-symbolic")
+        .icon_name("folder-symbolic")
         .active(true)
         .build();
     sidebar_toggle.set_tooltip_text(Some("Показать или скрыть источники"));
@@ -1093,19 +1093,6 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
     )]);
     let brand = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     brand.append(&sidebar_toggle);
-    let icon_data = glib::Bytes::from_static(include_bytes!(
-        "../packaging/io.github.skyarse.ArchiveSearch.svg"
-    ));
-    let icon_stream = gio::MemoryInputStream::from_bytes(&icon_data);
-    if let Ok(logo) = gtk::gdk_pixbuf::Pixbuf::from_stream_at_scale(
-        &icon_stream,
-        24,
-        24,
-        true,
-        gio::Cancellable::NONE,
-    ) {
-        brand.append(&gtk::Image::from_pixbuf(Some(&logo)));
-    }
     brand.append(&label(TITLE, Some("app-name")));
     let toolbar = gtk::CenterBox::new();
     toolbar.add_css_class("app-toolbar");
