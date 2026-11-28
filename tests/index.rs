@@ -195,3 +195,69 @@ fn retains_index_after_real_unmount() -> Result<()> {
     assert_eq!(search(&db, "monthly", 0)?.0[0].state, OFFLINE);
     Ok(())
 }
+
+#[test]
+fn ranks_names_and_combines_words_extensions_and_scopes() -> Result<()> {
+    use archive_search::{SearchScope, search_scoped};
+    let tmp = tempdir()?;
+    let one = tmp.path().join("one");
+    let two = tmp.path().join("two");
+    fs::create_dir(&one)?;
+    fs::create_dir(&two)?;
+    let first = one.join("Счета.zip");
+    let second = two.join("другие.zip");
+    write_zip(
+        &first,
+        &[
+            ("2025/ОТЧЁТ.PDF", "a"),
+            ("2025/черновой отчёт.pdf", "b"),
+            ("2025/отчёт.txt", "c"),
+            ("2024/отчёт.pdf", "d"),
+            ("отчёт/2025/скан.pdf", "e"),
+        ],
+    )?;
+    write_zip(&second, &[("2025/отчет.pdf", "f")])?;
+    let mut db = initialize(&tmp.path().join("index.sqlite"))?;
+    let sid = add_source(&db, one.to_str().unwrap())?;
+    let other = add_source(&db, two.to_str().unwrap())?;
+    for id in [sid, other] {
+        scan(&mut db, id, None, &tmp.path().join("heartbeat"))?;
+    }
+    let scope = SearchScope {
+        source: Some(sid),
+        archive: None,
+    };
+    let hits = search_scoped(&db, "отчет *.pdf 2025", &scope, 0)?.0;
+    assert_eq!(hits.len(), 3);
+    assert_eq!(hits[0].member, "2025/ОТЧЁТ.PDF");
+    assert_eq!(hits[2].member, "отчёт/2025/скан.pdf");
+    assert_eq!(search(&db, "*.pDf 2025 счетА", 0)?.0.len(), 3);
+    let archive = SearchScope {
+        source: Some(sid),
+        archive: Some(first.to_str().unwrap().into()),
+    };
+    assert_eq!(search_scoped(&db, "", &archive, 0)?.0.len(), 5);
+    assert_eq!(search_scoped(&db, "*.txt", &archive, 0)?.0.len(), 1);
+    assert_eq!(search(&db, "%_", 0)?.0.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn old_index_normalizes_yo_before_searching_without_a_rescan() -> Result<()> {
+    let tmp = tempdir()?;
+    let path = tmp.path().join("index.sqlite");
+    let db = initialize(&path)?;
+    db.execute_batch(
+        "PRAGMA user_version=0;
+        INSERT INTO sources(id,path,state) VALUES (1,'/unmounted',2);
+        INSERT INTO archives(id,source,path,stamp) VALUES (1,1,'/unmounted/one.zip','stamp');
+        INSERT INTO entries(archive,ordinal,path,folded) VALUES (1,0,'Отчёт.pdf','отчёт.pdf');",
+    )?;
+    drop(db);
+    let db = initialize(&path)?;
+    let hits = search(&db, "отчет", 0)?.0;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].state, OFFLINE);
+    assert_eq!(hits[0].member, "Отчёт.pdf");
+    Ok(())
+}

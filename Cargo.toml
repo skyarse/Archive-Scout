@@ -2,7 +2,7 @@
 name = "archive-search"
 version = "0.1.0"
 edition = "2024"
-description = "Search for files inside ZIP archives on Linux"
+description = "Search ZIP archives and track disk usage on Linux"
 license = "GPL-3.0-only"
 repository = "https://github.com/skyarse/Archive-Scout"
 rust-version = "1.85"
@@ -10,7 +10,8 @@ rust-version = "1.85"
 [dependencies]
 anyhow = "1"
 gtk = { package = "gtk4", version = "0.10" }
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.37", features = ["bundled", "functions"] }
+libc = "0.2"
 tempfile = "3"
 unicode-normalization = "0.1"
 unicode-casefold = "0.2"

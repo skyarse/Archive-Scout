@@ -36,6 +36,7 @@ jobs:
           export XDG_RUNTIME_DIR="$(mktemp -d)"
           export XDG_DATA_HOME="$XDG_RUNTIME_DIR/data"
           export XDG_CACHE_HOME="$XDG_RUNTIME_DIR/cache"
+          export ARCHIVE_SCOUT_PREVIEWS="$RUNNER_TEMP/archive-scout-previews"
           export WAYLAND_DISPLAY=archive-scout-test
           export GDK_BACKEND=wayland GSK_RENDERER=cairo GTK_A11Y=none
           weston --backend=headless-backend.so --shell=kiosk-shell.so --no-config \
@@ -51,3 +52,9 @@ jobs:
             exit 1
           fi
           cargo test --locked --bin archive-search wayland_results_and_offline_actions -- --ignored
+      - name: Save application previews
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: archive-scout-previews
+          path: ${{ runner.temp }}/archive-scout-previews/*.png
+          if-no-files-found: error

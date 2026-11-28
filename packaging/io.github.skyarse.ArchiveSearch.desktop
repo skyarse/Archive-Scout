@@ -1,12 +1,12 @@
 [Desktop Entry]
 Type=Application
 Name=Archive Scout
-Comment=Find files by path inside ZIP archives
-Comment[ru]=Поиск файлов по имени и пути внутри ZIP
+Comment=Search ZIP archives and compare disk usage
+Comment[ru]=Поиск в ZIP и сравнение снимков дисков
 Exec=archive-search
 Icon=io.github.skyarse.ArchiveSearch
 Terminal=false
 Categories=Utility;FileTools;
-Keywords=archive;zip;search;
-Keywords[ru]=архив;zip;поиск;
+Keywords=archive;zip;search;storage;disk;
+Keywords[ru]=архив;zip;поиск;диск;место;
 StartupNotify=true

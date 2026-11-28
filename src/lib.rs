@@ -7,9 +7,15 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
-use unicode_casefold::UnicodeCaseFold;
-use unicode_normalization::UnicodeNormalization;
 use zip::ZipArchive;
+
+pub mod catalog;
+pub mod disk;
+pub mod query;
+pub mod snapshots;
+
+use query::fold;
+pub use query::{SearchScope, search_scoped};
 
 pub const APP_ID: &str = "io.github.skyarse.ArchiveSearch";
 pub const HOST_ROOT: &str = "/run/host/root";
@@ -193,10 +199,6 @@ fn fingerprint(metadata: &Metadata) -> String {
     )
 }
 
-fn fold(value: &str) -> String {
-    value.nfc().case_fold().collect()
-}
-
 pub fn database(path: &Path) -> Result<Connection> {
     let connection = Connection::open(path)?;
     connection.busy_timeout(Duration::from_secs(4))?;
@@ -234,6 +236,16 @@ pub fn initialize(path: &Path) -> Result<Connection> {
             INSERT INTO entry_search(entry_search,rowid,folded) VALUES('delete',old.id,old.folded);
          END;"
     )?;
+    if db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? == 0 {
+        db.execute_batch("BEGIN IMMEDIATE;
+            CREATE TRIGGER IF NOT EXISTS entry_update AFTER UPDATE OF folded ON entries BEGIN
+                INSERT INTO entry_search(entry_search,rowid,folded) VALUES('delete',old.id,old.folded);
+                INSERT INTO entry_search(rowid,folded) VALUES(new.id,new.folded);
+            END;
+            UPDATE entries SET folded=replace(folded,'ё','е') WHERE instr(folded,'ё')>0;
+            PRAGMA user_version=1;
+            COMMIT;")?;
+    }
     Ok(db)
 }
 
@@ -295,50 +307,7 @@ pub fn mark_unmounted(db: &Connection) -> Result<bool> {
 }
 
 pub fn search(db: &Connection, query: &str, offset: i64) -> Result<(Vec<Hit>, bool)> {
-    let query = query.trim().replace('\\', "/");
-    if query.is_empty() {
-        return Ok((Vec::new(), false));
-    }
-    let folded = fold(&query);
-    let (condition, needle) = if folded.chars().count() >= 3 {
-        (
-            "e.id IN (SELECT rowid FROM entry_search WHERE entry_search MATCH ?1)",
-            format!(r#""{}""#, folded.replace('"', r#""""#)),
-        )
-    } else {
-        ("instr(e.folded, ?1)>0", folded)
-    };
-    let mut statement = db.prepare_cached(&format!(
-        "WITH matches AS (
-            SELECT a.path AS archive, e.path AS member, e.ordinal, a.stamp,
-                CASE WHEN a.error!='' AND s.state!=2 THEN 3 ELSE s.state END AS state,
-                CASE WHEN s.state=2 OR a.error='' THEN s.detail ELSE a.error END AS detail,
-                row_number() OVER (
-                    PARTITION BY a.path, e.ordinal, e.path
-                    ORDER BY CASE WHEN a.error!='' THEN 4 WHEN s.state=1 THEN 0
-                                  WHEN s.state=3 THEN 1 ELSE 2 END, s.id
-                ) AS rank
-            FROM entries e JOIN archives a ON e.archive=a.id JOIN sources s ON a.source=s.id
-            WHERE {condition}
-        )
-        SELECT archive, member, ordinal, stamp, state, detail FROM matches
-        WHERE rank=1 ORDER BY archive, member, ordinal LIMIT ?2 OFFSET ?3"
-    ))?;
-    let mut hits = statement
-        .query_map(params![needle, PAGE_SIZE + 1, offset], |row| {
-            Ok(Hit {
-                archive: row.get(0)?,
-                member: row.get(1)?,
-                ordinal: row.get(2)?,
-                stamp: row.get(3)?,
-                state: row.get(4)?,
-                detail: row.get(5)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let more = hits.len() as i64 > PAGE_SIZE;
-    hits.truncate(PAGE_SIZE as usize);
-    Ok((hits, more))
+    search_scoped(db, query, &SearchScope::default(), offset)
 }
 
 fn read_entries(path: &Path) -> Result<(String, Vec<(usize, String, String)>)> {

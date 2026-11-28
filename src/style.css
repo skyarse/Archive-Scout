@@ -1,0 +1,16 @@
+.workspace { padding: 18px 20px 12px; }
+.source-pane { background-color: alpha(currentColor, 0.035); padding: 16px 10px 12px; }
+.source-pane > .heading { margin: 0 8px 4px; }
+.source-pane list { background-color: transparent; }
+.source-pane row { border-radius: 6px; }
+.source-item { padding: 10px; }
+.page-title { font-weight: bold; font-size: 1.3em; }
+.metrics { padding: 14px 18px; border-radius: 8px; background-color: alpha(currentColor, 0.055); }
+.metric { padding-right: 8px; }
+.metric .title-3 { font-size: 1.2em; font-weight: bold; }
+.path, .column, .positive { font-weight: bold; }
+.column, .progress-info { font-size: 0.93em; }
+.list-row { padding: 3px 7px; }
+.result-cell { padding: 6px 4px; }
+.result-cell .dim-label { font-size: 0.91em; }
+.empty { padding: 45px 12px; }
