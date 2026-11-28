@@ -12,6 +12,10 @@ Archive Scout ищет файлы внутри ZIP на нескольких д�
 
 Целевая платформа — Fedora 44 x86_64, KDE Plasma 6.7 и Wayland. Пакет использует `org.gnome.Platform//50` из Flathub и Flatpak 1.17 или новее.
 
+### AppImage для Gear Lever
+
+В успешной [сборке dev](https://github.com/skyarse/Archive-Scout/actions/workflows/release.yml?query=branch%3Adev) скачайте артефакт **archive-scout-appimage-dev**. Распакуйте ZIP и перетащите файл **Archive-Scout-x86_64.AppImage** в Gear Lever. Встроенный адрес обновлений указывает на стабильные GitHub Releases. Проверка обновлений станет доступна после публикации первого стабильного AppImage с файлом .zsync.
+
 ## Поиск в ZIP
 
 1. Нажмите «Добавить…» и выберите папку или корень смонтированного диска. Для SMB/NFS укажите локальную точку монтирования, например `/mnt/архивы`. Вложенную точку монтирования добавьте отдельным источником.

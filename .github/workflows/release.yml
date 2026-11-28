@@ -70,6 +70,53 @@ jobs:
             '
           (cd dist && sha256sum "$bundle" > SHA256SUMS)
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - name: Build AppImage for Gear Lever
+        run: |
+          sudo apt-get install -y --no-install-recommends librsvg2-bin zsync desktop-file-utils xvfb xauth
+          version=${{ steps.package.outputs.version }}
+          if [[ "$GITHUB_REF_NAME" == dev ]]; then version="$version-dev.${GITHUB_SHA:0:8}"; fi
+          VERSION="$version" packaging/build-appimage.sh
+      - name: Test packaged GTK window and index worker
+        run: |
+          image="$PWD/dist-appimage/Archive-Scout-x86_64.AppImage"
+          cd "$(mktemp -d)"
+          "$image" --appimage-extract >/dev/null
+          desktop-file-validate squashfs-root/io.github.skyarse.ArchiveSearch.desktop
+          test -s squashfs-root/io.github.skyarse.ArchiveSearch.png
+          test -e squashfs-root/usr/lib/libgtk-4.so.1
+          export XDG_DATA_HOME="$PWD/data" XDG_CACHE_HOME="$PWD/cache"
+          export GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none
+          xvfb-run -a dbus-run-session -- bash -euc '
+            APPIMAGE_EXTRACT_AND_RUN=1 "$1" >window.log 2>&1 &
+            pid=$!
+            trap "kill $pid 2>/dev/null || true" EXIT
+            for n in {1..120}; do
+              xwininfo -root -tree | grep -F "Archive Scout" >/dev/null && break
+              kill -0 "$pid" || { cat window.log; exit 1; }
+              sleep .25
+            done
+            xwininfo -root -tree | grep -F "Archive Scout"
+          ' _ "$image"
+          python3 - <<'PYTEST'
+          import os, pathlib, sqlite3, subprocess, zipfile
+          root = pathlib.Path.cwd()
+          source = root / "source"
+          source.mkdir()
+          with zipfile.ZipFile(source / "sample.zip", "w") as archive:
+              archive.writestr("Папка/Отчёт.pdf", "sample")
+          db = root / "data/io.github.skyarse.ArchiveSearch/index.sqlite3"
+          with sqlite3.connect(db) as con:
+              sid = con.execute("INSERT INTO sources(path) VALUES (?)", (str(source),)).lastrowid
+          subprocess.run(["squashfs-root/AppRun", "--scan", str(db), str(sid), str(root / "heartbeat")], check=True)
+          with sqlite3.connect(db) as con:
+              assert con.execute("SELECT path FROM entries").fetchall() == [("Папка/Отчёт.pdf",)]
+          PYTEST
+      - name: Save checked AppImage
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: archive-scout-appimage-${{ github.ref_name }}
+          path: dist-appimage/*
+          if-no-files-found: error
       - name: Save checked bundle
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
@@ -92,6 +139,10 @@ jobs:
         with:
           name: archive-scout-release
           path: dist
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: archive-scout-appimage-main
+          path: dist-appimage
       - name: Publish release with checksum
         env:
           GH_TOKEN: ${{ github.token }}
@@ -100,9 +151,11 @@ jobs:
           tag="v$VERSION"
           bundle="Archive-Scout-$VERSION-x86_64.flatpak"
           (cd dist && sha256sum --check SHA256SUMS)
+          (cd dist-appimage && sha256sum --check SHA256SUMS)
+          cat dist-appimage/SHA256SUMS >> dist/SHA256SUMS
           notes="$RUNNER_TEMP/archive-scout-release-notes.md"
           cat "docs/release-notes/$VERSION.md" > "$notes"
-          printf '\nDownload the Flatpak bundle and its SHA-256 checksum below.\n\n[Build and verification](%s/%s/actions/runs/%s)\n' \
+          printf '\nDownload the Flatpak or AppImage with its SHA-256 checksum below.\n\n[Build and verification](%s/%s/actions/runs/%s)\n' \
             "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" >> "$notes"
           gh release create "$tag" --target "$GITHUB_SHA" --title "Archive Scout $VERSION" \
-            --notes-file "$notes" --latest "dist/$bundle" dist/SHA256SUMS
+            --notes-file "$notes" --latest "dist/$bundle" dist-appimage/Archive-Scout-x86_64.AppImage{,.zsync} dist/SHA256SUMS
