@@ -72,7 +72,7 @@ jobs:
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
       - name: Build AppImage for Gear Lever
         run: |
-          sudo apt-get install -y --no-install-recommends librsvg2-bin zsync desktop-file-utils xvfb xauth
+          sudo apt-get install -y --no-install-recommends librsvg2-bin zsync desktop-file-utils xvfb xauth x11-utils
           version=${{ steps.package.outputs.version }}
           if [[ "$GITHUB_REF_NAME" == dev ]]; then version="$version-dev.${GITHUB_SHA:0:8}"; fi
           VERSION="$version" packaging/build-appimage.sh
