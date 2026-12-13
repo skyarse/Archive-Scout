@@ -15,7 +15,7 @@ fetch() {
     echo "$digest  $name" | sha256sum --check
     chmod +x "$name"
 }
-fetch linuxdeploy/linuxdeploy 699514588 linuxdeploy df908b19f1ed1cdafa79508d415aa12d6c56ce4d56d4149aa8c09286718706e5
+fetch linuxdeploy/linuxdeploy 817816807 linuxdeploy 36afdc02a991409fc418c110ecc23b1d0e89b792b437551d64a165c585efb0a1
 fetch AppImage/appimagetool 715388534 appimagetool e8c1169c4af66c3184d7ee110713d4be04befe671fa358e2c1591ee840553b03
 fetch AppImage/type2-runtime 657374641 runtime 617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46
 id=io.github.skyarse.ArchiveSearch
