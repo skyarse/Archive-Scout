@@ -3,6 +3,8 @@ name: Flatpak Release
 on:
   push:
     branches: [dev, main]
+  pull_request:
+    branches: [main, dev]
   workflow_dispatch:
 
 permissions:
@@ -14,13 +16,12 @@ concurrency:
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     outputs:
       version: ${{ steps.package.outputs.version }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install GTK 4 development libraries
@@ -49,6 +50,7 @@ jobs:
             bundle="Archive-Scout-$version-dev-x86_64.flatpak"
           fi
           mkdir -p dist
+          # NOTE: Ubuntu 26.04 ships Flatpak 1.16.x; packaging/build-flatpak.sh requires --require-version=1.17.0.
           docker run --rm \
             --mount "type=bind,source=$PWD,target=/project,readonly" \
             --mount "type=bind,source=$PWD/dist,target=/dist" \
@@ -74,7 +76,7 @@ jobs:
         run: |
           sudo apt-get install -y --no-install-recommends librsvg2-bin zsync desktop-file-utils xvfb xauth x11-utils
           version=${{ steps.package.outputs.version }}
-          if [[ "$GITHUB_REF_NAME" == dev ]]; then version="$version-dev.${GITHUB_SHA:0:8}"; fi
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then version="$version-dev.${GITHUB_SHA:0:8}"; fi
           VERSION="$version" packaging/build-appimage.sh
       - name: Test packaged GTK window and index worker
         run: |
@@ -116,34 +118,46 @@ jobs:
           sudo apt-get install -y --no-install-recommends xdg-desktop-portal xdg-desktop-portal-kde xdotool
           bash tests/kde-folder-picker.sh dist-appimage/Archive-Scout-x86_64.AppImage
       - name: Save checked AppImage
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: archive-scout-appimage-${{ github.ref_name }}
+          name: archive-scout-appimage-${{ github.ref == 'refs/heads/main' && 'main' || 'dev' }}
           path: dist-appimage/*
           if-no-files-found: error
       - name: Save checked bundle
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: archive-scout-${{ github.ref_name == 'main' && 'release' || 'dev' }}
+          name: archive-scout-${{ github.ref == 'refs/heads/main' && 'release' || 'dev' }}
           path: dist/*
           if-no-files-found: error
 
+  security:
+    needs: [build]
+    permissions:
+      contents: read
+      security-events: write
+    uses: skyarse/ci-workflows/.github/workflows/trivy.yml@9dac9ef4706b97963e5b0af1f59bdcafb7a73916 # v1.0.0
+    with:
+      title: Trivy pre-release scan (${{ github.ref_name }})
+      appimage-artifact: archive-scout-appimage-${{ github.ref == 'refs/heads/main' && 'main' || 'dev' }}
+      flatpak-artifact: archive-scout-${{ github.ref == 'refs/heads/main' && 'release' || 'dev' }}
+      sarif-category: archive-scout
+
   publish:
-    if: github.ref == 'refs/heads/main'
-    needs: build
-    runs-on: ubuntu-24.04
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [build, security]
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: archive-scout-release
           path: dist
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: archive-scout-appimage-main
           path: dist-appimage
