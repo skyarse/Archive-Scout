@@ -121,6 +121,10 @@ impl Store {
         Ok(Self { db })
     }
 
+    pub fn cancel_when(&self, stale: impl FnMut() -> bool + Send + 'static) {
+        self.db.progress_handler(2000, Some(stale));
+    }
+
     pub fn sources(&self) -> Result<Vec<Source>> {
         let mut query = self
             .db
@@ -142,7 +146,8 @@ impl Store {
             .parent()
             .ok_or_else(|| io::Error::other("Папка базы не определена."))?;
         let data_path = scan::selected_path(data);
-        if path.starts_with(&data_path) {
+        let (resolved, _) = crate::resolve(&path, crate::filesystem_root().as_deref())?;
+        if path.starts_with(&data_path) || resolved.starts_with(&data_path) {
             return Err(
                 io::Error::other("Папка данных приложения исключена из сканирования.").into(),
             );

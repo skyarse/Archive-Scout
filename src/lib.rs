@@ -1,9 +1,10 @@
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -49,6 +50,8 @@ const VIRTUAL: &[&str] = &[
 
 #[derive(Debug)]
 pub struct Source {
+    pub updated: Option<i64>,
+    pub automatic: bool,
     pub id: i64,
     pub path: String,
     pub state: i64,
@@ -57,6 +60,7 @@ pub struct Source {
 
 #[derive(Debug, Clone)]
 pub struct Hit {
+    pub source_path: String,
     pub archive: String,
     pub member: String,
     pub ordinal: usize,
@@ -215,11 +219,19 @@ pub fn initialize(path: &Path) -> Result<Connection> {
             id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT UNIQUE NOT NULL,
             mount TEXT, state INTEGER NOT NULL DEFAULT 0, detail TEXT NOT NULL DEFAULT ''
          );
+         CREATE TABLE IF NOT EXISTS manual_sources (
+            source INTEGER PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE
+         );
+         CREATE TABLE IF NOT EXISTS last_scan (
+            source INTEGER PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,
+            root TEXT NOT NULL, updated INTEGER NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS archives (
             id INTEGER PRIMARY KEY, source INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
             path TEXT NOT NULL, stamp TEXT NOT NULL, error TEXT NOT NULL DEFAULT '',
             UNIQUE(source, path)
          );
+         CREATE INDEX IF NOT EXISTS archives_path ON archives(path);
          CREATE TABLE IF NOT EXISTS entries (
             id INTEGER PRIMARY KEY,
             archive INTEGER NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
@@ -262,8 +274,22 @@ pub fn add_source(db: &Connection, path: &str) -> Result<i64> {
     )
 }
 
+pub fn set_automatic(db: &Connection, id: i64, enabled: bool) -> Result<()> {
+    let sql = if enabled {
+        "DELETE FROM manual_sources WHERE source=?"
+    } else {
+        "INSERT OR IGNORE INTO manual_sources(source) VALUES (?)"
+    };
+    db.execute(sql, [id])?;
+    Ok(())
+}
+
 pub fn sources(db: &Connection) -> Result<Vec<Source>> {
-    let mut statement = db.prepare("SELECT id, path, state, detail FROM sources ORDER BY path")?;
+    let mut statement = db.prepare(
+        "SELECT id, path, state, detail, updated, manual_sources.source IS NULL
+        FROM sources LEFT JOIN last_scan ON last_scan.source=sources.id
+        LEFT JOIN manual_sources ON manual_sources.source=sources.id ORDER BY path",
+    )?;
     Ok(statement
         .query_map([], |row| {
             Ok(Source {
@@ -271,6 +297,8 @@ pub fn sources(db: &Connection) -> Result<Vec<Source>> {
                 path: row.get(1)?,
                 state: row.get(2)?,
                 detail: row.get(3)?,
+                updated: row.get(4)?,
+                automatic: row.get(5)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?)
@@ -310,12 +338,61 @@ pub fn search(db: &Connection, query: &str, offset: i64) -> Result<(Vec<Hit>, bo
     search_scoped(db, query, &SearchScope::default(), offset)
 }
 
-fn read_entries(path: &Path) -> Result<(String, Vec<(usize, String, String)>)> {
+struct Heartbeat {
+    path: PathBuf,
+    tick: Cell<Instant>,
+}
+
+impl Heartbeat {
+    fn new(path: &Path) -> Self {
+        Self {
+            path: path.to_owned(),
+            tick: Cell::new(Instant::now()),
+        }
+    }
+
+    fn pulse(&self) -> io::Result<()> {
+        if self.tick.get().elapsed() >= Duration::from_secs(2) {
+            fs::write(&self.path, b"")?;
+            self.tick.set(Instant::now());
+        }
+        Ok(())
+    }
+}
+
+// A large ZIP can spend the entire watchdog interval reading its central directory.
+struct ArchiveReader<'a> {
+    file: &'a File,
+    heartbeat: &'a Heartbeat,
+}
+
+impl Read for ArchiveReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.read(buf)?;
+        self.heartbeat.pulse()?;
+        Ok(n)
+    }
+}
+
+impl Seek for ArchiveReader<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.file.seek(pos)
+    }
+}
+
+fn read_entries(
+    path: &Path,
+    heartbeat: &Heartbeat,
+) -> Result<(String, Vec<(usize, String, String)>)> {
     let file = File::open(path)?;
     let before = fingerprint(&file.metadata()?);
-    let archive = ZipArchive::new(&file)?;
+    let archive = ZipArchive::new(ArchiveReader {
+        file: &file,
+        heartbeat,
+    })?;
     let mut entries = Vec::with_capacity(archive.len());
     for (ordinal, name) in archive.file_names().enumerate() {
+        heartbeat.pulse()?;
         if !name.ends_with(['/', '\\']) {
             let name = name.replace('\\', "/");
             entries.push((ordinal, name.clone(), fold(&name)));
@@ -333,6 +410,7 @@ fn index_archive(
     source: i64,
     logical: &Path,
     physical: &Path,
+    heartbeat: &Heartbeat,
 ) -> Result<bool> {
     let path = text_path(logical)?;
     let current = fingerprint(&fs::symlink_metadata(physical)?);
@@ -349,7 +427,7 @@ fn index_archive(
         }
     }
 
-    let (stamp, entries) = match read_entries(physical) {
+    let (stamp, entries) = match read_entries(physical, heartbeat) {
         Ok(index) => index,
         Err(error) => {
             let message = format!("Архив недоступен для чтения: {error}");
@@ -381,6 +459,19 @@ fn index_archive(
 }
 
 pub fn scan(
+    db: &mut Connection,
+    source: i64,
+    prefix: Option<&Path>,
+    heartbeat: &Path,
+) -> Result<()> {
+    let sql_progress = Heartbeat::new(heartbeat);
+    db.progress_handler(10_000, Some(move || sql_progress.pulse().is_err()));
+    let result = scan_source(db, source, prefix, heartbeat);
+    db.progress_handler(0, None::<fn() -> bool>);
+    result
+}
+
+fn scan_source(
     db: &mut Connection,
     source: i64,
     prefix: Option<&Path>,
@@ -431,26 +522,27 @@ pub fn scan(
         .filter(|child| child.point != mount.point && child.point.starts_with(&physical))
         .map(|child| &child.point)
         .collect();
-    let mut stack = vec![(logical, physical.clone())];
+    let mut stack = vec![(logical.clone(), physical.clone())];
+    let mut gaps = HashSet::new();
     let mut seen = HashSet::new();
     let mut failures = 0;
     let mut bad_archives = 0;
     let mut scanned_root = false;
     fs::write(heartbeat, b"")?;
-    let mut tick = Instant::now();
+    let progress = Heartbeat::new(heartbeat);
 
     while let Some((logical_dir, physical_dir)) = stack.pop() {
+        progress.pulse()?;
         let Ok(directory) = fs::read_dir(&physical_dir) else {
+            gaps.insert(logical_dir);
             failures += 1;
             continue;
         };
         scanned_root = true;
         for entry in directory {
-            if tick.elapsed() >= Duration::from_secs(2) {
-                fs::write(heartbeat, b"")?;
-                tick = Instant::now();
-            }
+            progress.pulse()?;
             let Ok(entry) = entry else {
+                gaps.insert(logical_dir.clone());
                 failures += 1;
                 continue;
             };
@@ -459,6 +551,7 @@ pub fn scan(
                 continue;
             }
             let Ok(kind) = entry.file_type() else {
+                gaps.insert(logical_dir.join(entry.file_name()));
                 failures += 1;
                 continue;
             };
@@ -475,7 +568,7 @@ pub fn scan(
                     continue;
                 };
                 seen.insert(name.to_owned());
-                match index_archive(db, source, &logical, &physical) {
+                match index_archive(db, source, &logical, &physical, &progress) {
                     Ok(true) => {}
                     Ok(false) => bad_archives += 1,
                     Err(_) => failures += 1,
@@ -498,7 +591,7 @@ pub fn scan(
     }
 
     let transaction = db.transaction()?;
-    if failures == 0 {
+    {
         let known = {
             let mut entries = transaction.prepare("SELECT id,path FROM archives WHERE source=?")?;
             entries
@@ -509,7 +602,12 @@ pub fn scan(
         };
         let mut delete = transaction.prepare("DELETE FROM archives WHERE id=?")?;
         for (id, path) in known {
-            if !seen.contains(&path) {
+            progress.pulse()?;
+            if !seen.contains(&path)
+                && !Path::new(&path)
+                    .ancestors()
+                    .any(|parent| gaps.contains(parent))
+            {
                 delete.execute([id])?;
             }
         }
@@ -529,6 +627,11 @@ pub fn scan(
             },
         )
     };
+    transaction.execute(
+        "INSERT INTO last_scan(source,root,updated) VALUES (?,?,unixepoch())
+         ON CONFLICT(source) DO UPDATE SET root=excluded.root, updated=excluded.updated",
+        params![source, text_path(&logical)?],
+    )?;
     status(&transaction, source, state, &detail)?;
     transaction.commit()?;
     Ok(())
@@ -580,4 +683,28 @@ pub fn extract(
     output.flush()?;
     output.persist_noclobber(destination)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zip_reader_refreshes_watchdog_during_one_archive() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("archive.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&path)?);
+        zip.start_file("file", zip::write::SimpleFileOptions::default())?;
+        zip.finish()?;
+        let heartbeat = Heartbeat::new(&temp.path().join("heartbeat"));
+        heartbeat.tick.set(Instant::now() - Duration::from_secs(3));
+        let file = File::open(path)?;
+        let archive = ZipArchive::new(ArchiveReader {
+            file: &file,
+            heartbeat: &heartbeat,
+        })?;
+        assert_eq!(archive.len(), 1);
+        assert!(heartbeat.path.is_file());
+        Ok(())
+    }
 }

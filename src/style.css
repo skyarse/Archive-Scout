@@ -1,20 +1,60 @@
-.app-toolbar { padding: 7px 12px; background-color: alpha(currentColor, 0.035); }
-.app-name { font-weight: bold; }
-.mode-tabs button { padding: 5px 16px; }
-.name-action { padding: 1px 3px; }
-.workspace { padding: 18px 20px 12px; }
-.source-pane { background-color: alpha(currentColor, 0.035); padding: 16px 10px 12px; }
-.source-pane > .heading { margin: 0 8px 4px; }
+@define-color scout_teal #116d69;
+.app-toolbar { padding: 10px 16px; }
+.app-name { font-size: 1.12em; font-weight: bold; }
+.app-toolbar toggle, .mode-tabs button, .workspace button, .source-pane button {
+  border-radius: 8px; padding: 6px 12px;
+}
+.app-toolbar > box > button:checked, .mode-tabs button:checked,
+.workspace button.suggested-action:not(:disabled) {
+  background-image: none; background-color: @scout_teal;
+  color: white; text-shadow: none; border-color: transparent; box-shadow: none;
+}
+.workspace button.suggested-action:hover { background-color: #075751; }
+.mode-tabs { background: alpha(currentColor, 0.06); padding: 4px; border-radius: 11px; }
+.mode-tabs button { padding: 5px 20px; border: 0; background: transparent; box-shadow: none; }
+.mode-tabs button:hover { background-color: alpha(currentColor, 0.08); }
+.workspace { padding: 20px 24px 14px; }
+.workspace entry, .workspace searchentry {
+  padding: 7px 10px; border-radius: 9px;
+}
+.page-title, .title-2 { font-weight: bold; font-size: 1.45em; }
+.source-pane { background-color: alpha(currentColor, 0.03); padding: 22px 10px 14px; }
+.source-pane > .heading { margin: 0 10px 6px; font-size: 0.85em; letter-spacing: 1.3px; opacity: 0.78; }
 .source-pane list { background-color: transparent; }
-.source-pane row { border-radius: 6px; }
+.source-pane row { border-radius: 9px; margin: 2px 0; padding: 3px; }
+.source-pane row:selected, .archive-results row:selected {
+  background: mix(@theme_base_color, #18aa98, 0.17); color: @theme_fg_color; box-shadow: inset 3px 0 @scout_teal;
+}
+.source-pane row:selected label, .archive-results row:selected label { color: @theme_fg_color; }
 .source-item { padding: 10px; }
-.page-title { font-weight: bold; font-size: 1.3em; }
-.metrics { padding: 14px 18px; border-radius: 8px; background-color: alpha(currentColor, 0.055); }
-.metric { padding-right: 8px; }
-.metric .title-3 { font-size: 1.2em; font-weight: bold; }
-.path, .column, .positive { font-weight: bold; }
-.column, .progress-info { font-size: 0.93em; }
-.list-row { padding: 3px 7px; }
-.result-cell { padding: 6px 4px; }
-.result-cell .dim-label { font-size: 0.91em; }
-.empty { padding: 45px 12px; }
+.source-name, .path, .column, .result-cell .heading { font-weight: bold; }
+.source-state, .result-cell .dim-label, .column, .progress-info { font-size: 0.92em; }
+.source-state, .result-cell .dim-label { opacity: 0.82; }
+.source-pane row checkbutton { font-size: 0.86em; padding: 2px 0; }
+.source-dot { margin-left: 9px; font-size: 0.85em; }
+.source-pane row .source-dot.online { color: #17917a; }
+.source-pane row .source-dot.offline { color: #79888f; }
+.source-pane row .source-dot.warning { color: #c7641a; }
+.metrics { padding: 15px 18px; border-radius: 11px; background-color: alpha(currentColor, 0.055); }
+.metric .title-3 { font-size: 1.28em; font-weight: bold; }
+.metric .dim-label { font-size: 0.92em; opacity: 0.8; }
+progressbar trough, progressbar progress { margin: 0; min-width: 3px; min-height: 6px; border: none; border-radius: 6px; }
+progressbar trough { background: alpha(currentColor, 0.12); }
+progressbar progress { background: @scout_teal; }
+.size-bar trough, .size-bar progress { min-height: 4px; min-width: 3px; margin: 0; }
+.size-bar progress { background: #528da2; }
+.list-row { padding: 5px 9px; }
+.workspace button.name-action { padding: 2px 3px; }
+.result-cell { padding: 7px 6px; }
+.archive-results header button { font-size: 0.92em; opacity: 0.85; }
+.positive { color: mix(currentColor, #e05713, 0.68); font-weight: bold; }
+.negative { color: mix(currentColor, #029b80, 0.72); font-weight: bold; }
+.empty { padding: 40px 12px; }
+
+.workspace .archive-results header button {
+  padding: 5px 10px; border: 0; border-radius: 0; background: transparent;
+  box-shadow: none; color: @theme_fg_color;
+}
+.workspace .archive-results header button label { color: @theme_fg_color; }
+.workspace searchentry:focus-within { outline-color: #278d84; }
+.source-pane check:checked { background: @scout_teal; border-color: @scout_teal; }

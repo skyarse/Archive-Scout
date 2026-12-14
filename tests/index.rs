@@ -261,3 +261,70 @@ fn old_index_normalizes_yo_before_searching_without_a_rescan() -> Result<()> {
     assert_eq!(hits[0].member, "Отчёт.pdf");
     Ok(())
 }
+
+#[test]
+fn partial_scan_only_preserves_unreadable_subtree() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempdir()?;
+    let root = temp.path().join("root");
+    let hidden = root.join("private");
+    fs::create_dir_all(&hidden)?;
+    let removed = root.join("gone.zip");
+    write_zip(&removed, &[("deleted.txt", "x")])?;
+    write_zip(&hidden.join("saved.zip"), &[("retained.txt", "x")])?;
+    let mut db = initialize(&temp.path().join("index.sqlite"))?;
+    let id = add_source(&db, root.to_str().unwrap())?;
+    let beat = temp.path().join("beat");
+    scan(&mut db, id, None, &beat)?;
+    fs::remove_file(removed)?;
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0))?;
+    let denied = fs::read_dir(&hidden).is_err();
+    scan(&mut db, id, None, &beat)?;
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700))?;
+    assert!(search(&db, "deleted.txt", 0)?.0.is_empty());
+    let saved = search(&db, "retained.txt", 0)?.0;
+    assert_eq!(saved.len(), 1);
+    if denied {
+        assert_eq!(saved[0].state, PARTIAL);
+    }
+    Ok(())
+}
+
+#[test]
+fn alias_root_works_for_both_views_even_when_disconnected() -> Result<()> {
+    use archive_search::{SearchScope, disk, search_scoped, snapshots::Store};
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::AtomicBool;
+    let temp = tempdir()?;
+    let root = temp.path().join("real");
+    fs::create_dir(&root)?;
+    let link = temp.path().join("alias");
+    symlink("real", &link)?;
+    symlink(&root, root.join("loop"))?;
+    write_zip(&root.join("one.zip"), &[("file.txt", "a")])?;
+    assert_eq!(
+        disk::root_key(&link)?.fingerprint(),
+        disk::root_key(&root)?.fingerprint()
+    );
+    let mut db = initialize(&temp.path().join("index.sqlite"))?;
+    let id = add_source(&db, link.to_str().unwrap())?;
+    scan(&mut db, id, None, &temp.path().join("hb"))?;
+    fs::create_dir(temp.path().join("data"))?;
+    let file = temp.path().join("data/history.sqlite");
+    let mut store = Store::open(&file).unwrap();
+    store.add_source(&link, &file).unwrap();
+    let source = store.source(&link).unwrap().unwrap();
+    store
+        .scan(&source, None, &AtomicBool::new(false), |_| {})
+        .unwrap();
+    fs::rename(&root, temp.path().join("removed"))?;
+    scan(&mut db, id, None, &temp.path().join("hb"))?;
+    let scope = SearchScope {
+        source: Some(id),
+        archive: Some(link.join("one.zip").to_str().unwrap().into()),
+    };
+    let (hits, _) = search_scoped(&db, "", &scope, 0)?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].state, OFFLINE);
+    Ok(())
+}

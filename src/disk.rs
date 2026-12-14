@@ -4,6 +4,7 @@ use std::fs::{self, File};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -131,12 +132,11 @@ fn hex_path(path: &Path) -> String {
     text
 }
 
-fn mount_scope(path: &Path, mount_id: u64) -> io::Result<String> {
-    let base = host_path(path);
+fn mount_scope(base: &Path, mount_id: u64) -> io::Result<String> {
     let mut boundaries: Vec<_> = mounts()?
         .into_iter()
         .filter(|mount| mount.parent == mount_id && mount.point != base)
-        .filter_map(|mount| mount.point.strip_prefix(&base).ok().map(hex_path))
+        .filter_map(|mount| mount.point.strip_prefix(base).ok().map(hex_path))
         .collect();
     boundaries.sort_unstable();
     boundaries.dedup();
@@ -183,6 +183,7 @@ fn directory_flags() -> libc::c_int {
 }
 
 struct Root {
+    mapped: PathBuf,
     file: File,
     stat: libc::statx,
 }
@@ -190,18 +191,23 @@ struct Root {
 impl Root {
     fn open(path: &Path) -> io::Result<Self> {
         let path = normalize(path)?;
-        let mut file = File::open("/")?;
-        let mapped = host_path(&path);
+        // Resolve only the user-selected root. Child links remain excluded.
+        let (_, mapped) =
+            crate::resolve(&path, crate::filesystem_root().as_deref()).map_err(io::Error::other)?;
+        let mut file = File::options()
+            .read(true)
+            .custom_flags(libc::O_PATH | directory_flags())
+            .open("/")?;
         for part in mapped.components() {
             if let Component::Normal(name) = part {
                 file = open_at(&file, name, libc::O_PATH | directory_flags())?;
             }
         }
         let stat = stat(&file, OsStr::new(""))?;
-        Ok(Self { file, stat })
+        Ok(Self { mapped, file, stat })
     }
 
-    fn key(&self, path: &Path) -> io::Result<RootKey> {
+    fn key(&self) -> io::Result<RootKey> {
         let mut info = std::mem::MaybeUninit::<libc::statfs>::zeroed();
         if unsafe { libc::fstatfs(self.file.as_raw_fd(), info.as_mut_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
@@ -213,8 +219,8 @@ impl Root {
             .into_iter()
             .find(|mount| mount.id == self.stat.stx_mnt_id)
             .ok_or_else(|| io::Error::other("Точка монтирования недоступна."))?;
-        let mapped = host_path(path);
-        let offset = mapped
+        let offset = self
+            .mapped
             .strip_prefix(&mount.point)
             .map_err(io::Error::other)?;
         let inside = if offset.as_os_str().is_empty() {
@@ -260,7 +266,7 @@ impl RootKey {
 }
 
 pub fn root_key(path: &Path) -> io::Result<RootKey> {
-    Root::open(path)?.key(path)
+    Root::open(path)?.key()
 }
 
 #[derive(Debug)]
@@ -271,7 +277,7 @@ pub struct Space {
 
 pub fn space(path: &Path, expected: &str) -> io::Result<Space> {
     let root = Root::open(path)?;
-    if root.key(path)?.fingerprint() != expected {
+    if root.key()?.fingerprint() != expected {
         return Err(unavailable(path));
     }
     root.space()
@@ -340,11 +346,11 @@ pub fn walk(
 ) -> io::Result<Report> {
     check_cancel(cancelled)?;
     let root = Root::open(path).map_err(|_| unavailable(path))?;
-    let before = root.key(path)?;
+    let before = root.key()?;
     if before.fingerprint() != expected {
         return Err(unavailable(path));
     }
-    let scope = mount_scope(path, before.mount_id)?;
+    let scope = mount_scope(&root.mapped, before.mount_id)?;
     let mut context = Walk {
         mount_id: before.mount_id,
         device: before.device,
@@ -358,11 +364,12 @@ pub fn walk(
         link_entries: 0,
     };
     let bytes = context.directory(&root.file, Path::new(""), &root.stat)?;
-    let after = root_key(path).map_err(|_| unavailable(path))?;
+    let reopened = Root::open(path).map_err(|_| unavailable(path))?;
+    let after = reopened.key()?;
     if before.mount_id != after.mount_id || before.fingerprint() != after.fingerprint() {
         return Err(unavailable(path));
     }
-    if mount_scope(path, after.mount_id)? != scope {
+    if mount_scope(&reopened.mapped, after.mount_id)? != scope {
         return Err(io::Error::other(
             "Во время обхода изменились точки монтирования.",
         ));
@@ -505,7 +512,7 @@ impl Walk<'_> {
 
 pub fn reveal(path: &Path, relative: &Path, expected: &str) -> io::Result<PathBuf> {
     let root = Root::open(path)?;
-    if root.key(path)?.fingerprint() != expected {
+    if root.key()?.fingerprint() != expected {
         return Err(unavailable(path));
     }
     let mut dir = root.file;

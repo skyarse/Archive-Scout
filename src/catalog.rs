@@ -13,28 +13,56 @@ pub fn previous_databases(native_data: &Path, home: &Path) -> Vec<PathBuf> {
     ]
 }
 
+fn import_history(old: &Path, target: &Path) -> Result<()> {
+    let source = Connection::open_with_flags(old, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    source.prepare("SELECT id, path, fingerprint FROM sources")?;
+    source.prepare("SELECT id, source, scope FROM snapshots")?;
+    let temp = tempfile::NamedTempFile::new_in(target.parent().context("Нет папки данных")?)?;
+    source
+        .execute(
+            "VACUUM INTO ?1",
+            [temp.path().to_str().context("Путь не в UTF-8")?],
+        )
+        .context("Не удалось перенести снимки «Куда делось место?»")?;
+    // Validate the copy before publishing it. A bad import must not poison later launches.
+    {
+        let copy = Store::open(temp.path()).map_err(anyhow::Error::from_boxed)?;
+        for source in copy.sources().map_err(anyhow::Error::from_boxed)? {
+            anyhow::ensure!(source.path.is_absolute(), "Некорректный путь источника");
+            copy.snapshots(source.id)
+                .map_err(anyhow::Error::from_boxed)?;
+        }
+    }
+    match temp.persist_noclobber(target) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error.error.into()),
+    }
+}
+
 pub fn open_snapshots(
     index: &mut Connection,
     target: &Path,
     candidates: &[PathBuf],
 ) -> Result<Store> {
+    let (store, warning) = open_snapshots_with_warning(index, target, candidates)?;
+    if let Some(message) = warning {
+        eprintln!("{message}");
+    }
+    Ok(store)
+}
+
+pub fn open_snapshots_with_warning(
+    index: &mut Connection,
+    target: &Path,
+    candidates: &[PathBuf],
+) -> Result<(Store, Option<String>)> {
+    let mut warning = None;
     if !target.try_exists()? {
-        if let Some(old) = candidates.iter().find(|path| path.is_file()) {
-            let source = Connection::open_with_flags(old, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            source.prepare("SELECT id, path, fingerprint FROM sources")?;
-            source.prepare("SELECT id, source, scope FROM snapshots")?;
-            let temp =
-                tempfile::NamedTempFile::new_in(target.parent().context("Нет папки данных")?)?;
-            source
-                .execute(
-                    "VACUUM INTO ?1",
-                    [temp.path().to_str().context("Путь не в UTF-8")?],
-                )
-                .context("Не удалось перенести снимки «Куда делось место?»")?;
-            match temp.persist_noclobber(target) {
-                Ok(_) => {}
-                Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error.error.into()),
+        for old in candidates.iter().filter(|path| path.is_file()) {
+            match import_history(old, target) {
+                Ok(()) => break,
+                Err(error) => warning = Some(format!("{} — {error:#}", old.display())),
             }
         }
     }
@@ -60,7 +88,7 @@ pub fn open_snapshots(
         }
     }
     transaction.commit()?;
-    Ok(store)
+    Ok((store, warning))
 }
 
 pub fn remove_source(index: &Connection, id: i64) -> Result<()> {

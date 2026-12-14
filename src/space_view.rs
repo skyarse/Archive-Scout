@@ -5,7 +5,7 @@ use gtk::{gio, glib};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -89,6 +89,8 @@ pub struct SpaceView {
     free: gtk::Label,
     total: gtk::Label,
     scanned: gtk::Label,
+    delta: gtk::Label,
+    capacity: gtk::ProgressBar,
     dates: gtk::Label,
     status: gtk::Label,
     progress: gtk::ProgressBar,
@@ -105,7 +107,8 @@ pub struct SpaceView {
     next: gtk::Button,
     busy: RefCell<Option<Arc<AtomicBool>>>,
     position: RefCell<Position>,
-    view_request: Cell<u64>,
+    view_request: Arc<AtomicU64>,
+    queries: mpsc::Sender<Box<dyn FnOnce() + Send>>,
     space_request: Cell<u64>,
 }
 
@@ -119,7 +122,7 @@ impl SpaceView {
         let body = vertical(12);
         body.add_css_class("workspace");
         let controls = horizontal(8);
-        let heading = caption("Снимки диска");
+        let heading = caption("Место на диске");
         heading.add_css_class("page-title");
         heading.set_hexpand(true);
         controls.append(&heading);
@@ -131,12 +134,19 @@ impl SpaceView {
         controls.append(&cancel);
         body.append(&controls);
 
-        let metrics = horizontal(10);
-        metrics.add_css_class("metrics");
+        let summary = vertical(10);
+        summary.add_css_class("metrics");
+        let metrics = horizontal(12);
+        let scanned = metric(&metrics, "Размер источника");
+        let delta = metric(&metrics, "Изменение");
         let free = metric(&metrics, "Свободно на диске");
         let total = metric(&metrics, "Ёмкость диска");
-        let scanned = metric(&metrics, "Размер источника");
-        body.append(&metrics);
+        summary.append(&metrics);
+        let capacity = gtk::ProgressBar::new();
+        capacity.set_tooltip_text(Some("Занято на всём диске"));
+        capacity.set_visible(false);
+        summary.append(&capacity);
+        body.append(&summary);
 
         let dates = faded("");
         dates.set_wrap(true);
@@ -220,6 +230,13 @@ impl SpaceView {
         progress.set_visible(false);
         body.append(&progress);
 
+        // Only one snapshot query may run at a time. Discard queued work on new input.
+        let (queries, requests) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        std::thread::spawn(move || {
+            while let Ok(query) = requests.recv() {
+                requests.try_iter().last().unwrap_or(query)();
+            }
+        });
         let ui = Rc::new(Self {
             window: window.clone(),
             body,
@@ -235,6 +252,8 @@ impl SpaceView {
             free,
             total,
             scanned,
+            delta,
+            capacity,
             dates,
             status,
             progress,
@@ -251,7 +270,8 @@ impl SpaceView {
             next,
             busy: RefCell::new(None),
             position: RefCell::default(),
-            view_request: Cell::new(0),
+            view_request: Default::default(),
+            queries,
             space_request: Cell::new(0),
         });
         ui.connect();
@@ -382,6 +402,7 @@ impl SpaceView {
             #[upgrade_or]
             glib::Propagation::Proceed,
             move |_| {
+                ui.view_request.fetch_add(1, Ordering::Relaxed);
                 if let Some(flag) = ui.busy.borrow().as_ref() {
                     flag.store(true, Ordering::Relaxed);
                 }
@@ -410,6 +431,7 @@ impl SpaceView {
     fn refresh_space(self: &Rc<Self>) {
         let request = self.space_request.get().wrapping_add(1);
         self.space_request.set(request);
+        self.capacity.set_visible(false);
         self.free.set_text("—");
         self.total.set_text("—");
         let Some(path) = self.selected_path.borrow().clone() else {
@@ -435,6 +457,11 @@ impl SpaceView {
                 Ok(Ok(space)) => {
                     ui.free.set_text(&format_size(space.available));
                     ui.total.set_text(&format_size(space.total));
+                    if space.total > 0 {
+                        let used = space.total.saturating_sub(space.available);
+                        ui.capacity.set_fraction(used as f64 / space.total as f64);
+                        ui.capacity.set_visible(true);
+                    }
                 }
                 Ok(Err(_)) => ui.free.set_text("Недоступно"),
                 Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
@@ -445,8 +472,8 @@ impl SpaceView {
     }
 
     fn refresh(self: &Rc<Self>) {
-        let request = self.view_request.get().wrapping_add(1);
-        self.view_request.set(request);
+        let latest = Arc::clone(&self.view_request);
+        let request = latest.fetch_add(1, Ordering::Relaxed) + 1;
         let source = self.selected();
         let has_source = self.selected_path.borrow().is_some();
         let busy = self.busy.borrow().is_some();
@@ -458,6 +485,12 @@ impl SpaceView {
         self.prev.set_sensitive(false);
         self.next.set_sensitive(false);
         self.scanned.set_text("—");
+        self.delta.set_text("—");
+        self.delta.remove_css_class("positive");
+        self.delta.remove_css_class("negative");
+        self.delta.set_tooltip_text(Some(
+            "Для сравнения нужны два полных снимка одного источника",
+        ));
         self.dates.set_text("");
         self.dates.set_tooltip_text(None);
         while let Some(child) = self.list.first_child() {
@@ -487,7 +520,12 @@ impl SpaceView {
             .as_ref()
             .map(|folder| source.path.join(folder))
             .unwrap_or_else(|| source.path.clone());
-        self.path.set_text(&displayed_path.to_string_lossy());
+        let relative = source
+            .path
+            .parent()
+            .and_then(|base| displayed_path.strip_prefix(base).ok())
+            .unwrap_or(&displayed_path);
+        self.path.set_text(&relative.to_string_lossy());
         self.path
             .set_tooltip_text(Some(&displayed_path.to_string_lossy()));
         self.up.set_sensitive(
@@ -546,6 +584,25 @@ impl SpaceView {
         {
             dates.push_str("  ·  Сравнение доступных данных");
         }
+        if let Some(old) = baseline
+            .as_ref()
+            .filter(|old| comparable && old.skipped == 0 && current.skipped == 0)
+        {
+            let change = current.bytes - old.bytes;
+            let sign = if change > 0 {
+                self.delta.add_css_class("positive");
+                "+"
+            } else if change < 0 {
+                self.delta.add_css_class("negative");
+                "−"
+            } else {
+                ""
+            };
+            self.delta
+                .set_text(&format!("{sign}{}", format_size(change.unsigned_abs())));
+            self.delta
+                .set_tooltip_text(Some("Изменение размера источника с предыдущего снимка"));
+        }
         self.dates.set_text(&dates);
         self.dates.set_tooltip_text(current.issue.as_deref());
         self.scanned.set_text(&format_size(current.bytes as u64));
@@ -561,18 +618,22 @@ impl SpaceView {
         };
         let database = self.database.clone();
         let (send, recv) = mpsc::channel();
-        std::thread::spawn(move || {
+        let _ = self.queries.send(Box::new(move || {
+            if latest.load(Ordering::Relaxed) != request {
+                return;
+            }
             let rows = Store::reader(&database).and_then(|store| {
+                store.cancel_when(move || latest.load(Ordering::Relaxed) != request);
                 store.filtered_rows(current.id, previous, folder.as_deref(), sort, page, &search)
             });
             let _ = send.send(rows);
-        });
+        }));
         let ui = Rc::downgrade(self);
         glib::timeout_add_local(Duration::from_millis(35), move || {
             let Some(ui) = ui.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            if ui.view_request.get() != request {
+            if ui.view_request.load(Ordering::Relaxed) != request {
                 return glib::ControlFlow::Break;
             }
             match recv.try_recv() {
@@ -611,6 +672,13 @@ impl SpaceView {
             self.page_label.set_text(&(page + 1).to_string());
         }
         self.scroller.vadjustment().set_value(0.0);
+        let largest = rows
+            .iter()
+            .take(store::PAGE_SIZE)
+            .filter_map(|row| row.now)
+            .max()
+            .unwrap_or_default()
+            .max(1);
         for row in rows.into_iter().take(store::PAGE_SIZE) {
             let line = horizontal(14);
             line.add_css_class("list-row");
@@ -676,7 +744,17 @@ impl SpaceView {
                 size.add_css_class("dim-label");
                 size.set_tooltip_text(Some("Размер в предыдущем снимке"));
             }
-            line.append(&size);
+            let size_cell = vertical(4);
+            size_cell.set_valign(gtk::Align::Center);
+            size_cell.append(&size);
+            if let Some(now) = row.now {
+                let bar = gtk::ProgressBar::new();
+                bar.add_css_class("size-bar");
+                bar.set_fraction(now as f64 / largest as f64);
+                bar.set_tooltip_text(Some("Относительно самого большого элемента на странице"));
+                size_cell.append(&bar);
+            }
+            line.append(&size_cell);
 
             let delta = row.delta();
             let change = if comparing && !row.certain {

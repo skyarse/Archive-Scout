@@ -366,7 +366,7 @@ fn imports_old_snapshots_once_and_filters_beyond_the_first_page() -> anyhow::Res
     let fixture = Fixture::new();
     let old = fixture.database();
     let mut store = Store::open(&old).map_err(Error::from_boxed)?;
-    for i in 0..105 {
+    for i in 0..305 {
         fixture.write(&format!("docs/{i}.txt"), 8192);
     }
     fixture.write("2025/Отчёт.PDF", 64);
@@ -386,7 +386,9 @@ fn imports_old_snapshots_once_and_filters_beyond_the_first_page() -> anyhow::Res
     let target = data.join("snapshots.sqlite");
     let candidates = vec![old.clone()];
     let mut index = initialize(&archive_db)?;
-    let imported = catalog::open_snapshots(&mut index, &target, &candidates)?;
+    let (imported, warning) =
+        catalog::open_snapshots_with_warning(&mut index, &target, &candidates)?;
+    assert!(warning.is_none());
     let latest = imported
         .snapshots(id)
         .map_err(Error::from_boxed)?
@@ -397,6 +399,24 @@ fn imports_old_snapshots_once_and_filters_beyond_the_first_page() -> anyhow::Res
         .map_err(Error::from_boxed)?;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].path, Path::new("2025/Отчёт.PDF"));
+    let reader = Store::reader(&target).map_err(Error::from_boxed)?;
+    reader.cancel_when(|| true);
+    let interrupted = reader.filtered_rows(latest.id, None, None, Sort::Size, 0, "*.txt");
+    let error = interrupted.unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<rusqlite::Error>()
+            .unwrap()
+            .sqlite_error_code(),
+        Some(rusqlite::ErrorCode::OperationInterrupted)
+    );
+    reader.cancel_when(|| false);
+    assert!(
+        !reader
+            .filtered_rows(latest.id, None, None, Sort::Size, 0, "*.txt")
+            .unwrap()
+            .is_empty()
+    );
     let shared = sources(&index)?;
     assert_eq!(shared.len(), 1);
     catalog::remove_source(&index, shared[0].id)?;
@@ -413,5 +433,24 @@ fn imports_old_snapshots_once_and_filters_beyond_the_first_page() -> anyhow::Res
             .current
             .is_some()
     );
+    Ok(())
+}
+
+#[test]
+fn broken_history_does_not_prevent_search_or_new_snapshots() -> anyhow::Result<()> {
+    use archive_search::{add_source, catalog, initialize};
+    let fixture = Fixture::new();
+    let old = fixture.database();
+    fs::write(&old, b"corrupt")?;
+    let target = old.with_file_name("new.sqlite");
+    let mut index = initialize(&old.with_file_name("index.sqlite"))?;
+    let id = add_source(&index, fixture.root().to_str().unwrap())?;
+    let (store, warning) =
+        catalog::open_snapshots_with_warning(&mut index, &target, std::slice::from_ref(&old))?;
+    assert!(warning.is_some());
+    assert_eq!(fs::read(old)?, b"corrupt");
+    assert!(store.add_source(&fixture.root(), &target).is_ok());
+    catalog::remove_source(&index, id)?;
+    assert!(store.sources().unwrap().is_empty());
     Ok(())
 }

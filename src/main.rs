@@ -12,13 +12,15 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime};
 use tempfile::{Builder, TempDir};
 
 const TITLE: &str = "Archive Scout";
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
-const SCAN_INTERVAL: Duration = Duration::from_secs(120);
+const SCAN_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const SCAN_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_SCANS: usize = 3;
 type SearchResult = Result<(Vec<Hit>, bool)>;
@@ -86,15 +88,12 @@ fn status_text(state: i64) -> &'static str {
 }
 
 fn alert(parent: &gtk::Window, title: &str, detail: &str) {
-    let dialog = gtk::MessageDialog::builder()
-        .transient_for(parent)
+    gtk::AlertDialog::builder()
+        .message(title)
+        .detail(detail)
         .modal(true)
-        .buttons(gtk::ButtonsType::Close)
-        .text(title)
-        .secondary_text(detail)
-        .build();
-    dialog.connect_response(|dialog, _| dialog.close());
-    dialog.present();
+        .build()
+        .show(Some(parent));
 }
 
 fn button(text: &str, class: Option<&str>) -> gtk::Button {
@@ -151,6 +150,14 @@ impl ScanJob {
     }
 }
 
+struct SourceRow {
+    id: i64,
+    path: String,
+    status: gtk::Label,
+    dot: gtk::Label,
+    automatic: gtk::CheckButton,
+}
+
 struct App {
     window: gtk::ApplicationWindow,
     db: Connection,
@@ -163,7 +170,7 @@ struct App {
     archive_filter: RefCell<Option<String>>,
     archive_chip: gtk::Button,
     source_list: gtk::ListBox,
-    source_rows: RefCell<Vec<(i64, gtk::Label, String)>>,
+    source_rows: RefCell<Vec<SourceRow>>,
     scan_button: gtk::Button,
     scan_status: gtk::Label,
     remove: gtk::Button,
@@ -190,15 +197,20 @@ struct App {
     action_running: Cell<bool>,
     offset: Cell<i64>,
     generation: Cell<u64>,
+    latest_query: Arc<AtomicU64>,
     rendered: Cell<u64>,
     more: Cell<bool>,
     search_due: Cell<Option<Instant>>,
+    refresh_pending: Cell<bool>,
     requests: Sender<Request>,
     results: Receiver<(u64, SearchResult)>,
     shutdown: Cell<bool>,
 }
 
-fn search_worker(database: PathBuf) -> (Sender<Request>, Receiver<(u64, SearchResult)>) {
+fn search_worker(
+    database: PathBuf,
+    latest: Arc<AtomicU64>,
+) -> (Sender<Request>, Receiver<(u64, SearchResult)>) {
     let (input, requests) = mpsc::channel::<Request>();
     let (results, output) = mpsc::channel();
     std::thread::spawn(move || {
@@ -209,7 +221,14 @@ fn search_worker(database: PathBuf) -> (Sender<Request>, Receiver<(u64, SearchRe
             }
             let (generation, query, scope, offset) = request;
             let result = match &db {
-                Ok(db) => archive_search::search_scoped(db, &query, &scope, offset),
+                Ok(db) => {
+                    let latest = Arc::clone(&latest);
+                    db.progress_handler(
+                        2000,
+                        Some(move || latest.load(Ordering::Relaxed) != generation),
+                    );
+                    archive_search::search_scoped(db, &query, &scope, offset)
+                }
                 Err(error) => Err(anyhow::anyhow!("{error:#}")),
             };
             if results.send((generation, result)).is_err() {
@@ -229,7 +248,7 @@ impl App {
         alert(self.parent(), title, &format!("{error}"));
     }
 
-    fn source_model(&self, preferred: Option<i64>) -> Result<()> {
+    fn source_model(self: &Rc<Self>, preferred: Option<i64>) -> Result<()> {
         let sources = archive_search::sources(&self.db)?;
         self.rebuilding_sources.set(true);
         while let Some(child) = self.source_list.first_child() {
@@ -256,17 +275,16 @@ impl App {
                 .file_name()
                 .and_then(|v| v.to_str())
                 .unwrap_or(&source.path);
-            let path = label(name, None);
+            let path = label(name, Some("source-name"));
             path.set_ellipsize(gtk::pango::EllipsizeMode::Start);
             path.set_tooltip_text(Some(&source.path));
-            let state = label("", Some("dim-label"));
+            let state = label("", Some("source-state"));
             state.set_ellipsize(gtk::pango::EllipsizeMode::End);
             box_.append(&path);
             box_.append(&state);
             let line = gtk::Box::new(gtk::Orientation::Horizontal, 3);
-            let icon = gtk::Image::from_icon_name("folder-symbolic");
-            icon.set_margin_start(10);
-            line.append(&icon);
+            let dot = label("●", Some("source-dot"));
+            line.append(&dot);
             box_.set_hexpand(true);
             line.append(&box_);
             row.set_tooltip_text(Some(&source.path));
@@ -275,7 +293,31 @@ impl App {
             if preferred == Some(source.id) {
                 selection = row;
             }
-            rows.push((source.id, state, source.path));
+            let automatic = gtk::CheckButton::with_label("Автообновление ZIP");
+            automatic.set_tooltip_text(Some("При запуске и каждые 30 минут для этого источника"));
+            automatic.set_active(source.automatic);
+            automatic.set_visible(false);
+            let id = source.id;
+            automatic.connect_toggled(glib::clone!(
+                #[weak(rename_to = app)]
+                self,
+                move |toggle| {
+                    if let Err(error) =
+                        archive_search::set_automatic(&app.db, id, toggle.is_active())
+                    {
+                        app.failure("Не удалось сохранить настройку", error);
+                        app.source_model(Some(id)).ok();
+                    }
+                }
+            ));
+            box_.append(&automatic);
+            rows.push(SourceRow {
+                id,
+                status: state,
+                path: source.path,
+                dot,
+                automatic,
+            });
         }
         drop(rows);
         self.source_list.select_row(Some(&selection));
@@ -292,8 +334,18 @@ impl App {
             .into_iter()
             .map(|source| (source.id, source))
             .collect();
-        for (id, label, _) in self.source_rows.borrow().iter() {
+        for row in self.source_rows.borrow().iter() {
+            let id = &row.id;
             if let Some(source) = sources.get(id) {
+                let label = &row.status;
+                row.dot.set_css_classes(&[
+                    "source-dot",
+                    match source.state {
+                        ONLINE if source.detail.is_empty() => "online",
+                        PARTIAL | ONLINE => "warning",
+                        _ => "offline",
+                    },
+                ]);
                 let text = if scans.contains_key(id) {
                     if source.state == OFFLINE {
                         "Недоступен · повторная проверка…"
@@ -307,8 +359,25 @@ impl App {
                 } else {
                     status_text(source.state)
                 };
-                label.set_text(text);
-                label.set_tooltip_text((!source.detail.is_empty()).then_some(&source.detail));
+                let updated = source
+                    .updated
+                    .and_then(|ts| glib::DateTime::from_unix_local(ts).ok())
+                    .and_then(|date| date.format("%d.%m %H:%M").ok());
+                let message = match updated {
+                    Some(time) if !scans.contains_key(id) && source.detail.is_empty() => {
+                        format!("{text} · {time}")
+                    }
+                    Some(time) if source.state == OFFLINE && !scans.contains_key(id) => {
+                        format!("Офлайн · {time}")
+                    }
+                    _ => text.to_owned(),
+                };
+                label.set_text(&message);
+                label.set_tooltip_text(Some(if source.detail.is_empty() {
+                    &message
+                } else {
+                    &source.detail
+                }));
             }
         }
         let active = !scans.is_empty() || !queue.is_empty();
@@ -333,20 +402,23 @@ impl App {
             .try_borrow()
             .ok()?
             .get((row.index() as usize).checked_sub(1)?)
-            .map(|item| item.0)
+            .map(|item| item.id)
     }
 
     fn scope_changed(&self) {
         let id = self.selected_source();
         self.remove.set_sensitive(id.is_some());
+        for row in self.source_rows.borrow().iter() {
+            row.automatic.set_visible(Some(row.id) == id);
+        }
         self.archive_filter.replace(None);
         self.archive_chip.set_visible(false);
         let path = id.and_then(|id| {
             self.source_rows
                 .borrow()
                 .iter()
-                .find(|item| item.0 == id)
-                .map(|item| PathBuf::from(&item.2))
+                .find(|item| item.id == id)
+                .map(|item| PathBuf::from(&item.path))
         });
         self.space.set_source(path);
         self.schedule_search(true);
@@ -377,7 +449,7 @@ impl App {
         let _ = self.search.grab_focus();
     }
 
-    fn add_path(&self, path: &str) -> Result<()> {
+    fn add_path(self: &Rc<Self>, path: &str) -> Result<()> {
         let path = path.trim_end_matches('/');
         let path = if path.is_empty() { "/" } else { path };
         let path = archive_search::disk::normalize(Path::new(path))?;
@@ -389,10 +461,13 @@ impl App {
         Ok(())
     }
 
-    fn all_sources(&self) -> Result<()> {
+    fn all_sources(&self, automatic: bool) -> Result<()> {
         let mut queue = self.queue.borrow_mut();
         let scans = self.scans.borrow();
         for source in archive_search::sources(&self.db)? {
+            if automatic && !source.automatic {
+                continue;
+            }
             if !queue.contains(&source.id) && !scans.contains_key(&source.id) {
                 queue.push_back(source.id);
             }
@@ -422,8 +497,11 @@ impl App {
                 self.refresh_search();
             }
         }
-        if now >= self.next_scan.get() {
-            self.all_sources()?;
+        if now >= self.next_scan.get()
+            && self.scans.borrow().is_empty()
+            && self.queue.borrow().is_empty()
+        {
+            self.all_sources(true)?;
         }
 
         let mut completed = Vec::new();
@@ -482,21 +560,31 @@ impl App {
             self.source_status()?;
         }
         if !completed.is_empty() {
+            self.next_scan.set(now + SCAN_INTERVAL);
             self.refresh_search();
         }
         Ok(())
     }
 
     fn refresh_search(&self) {
-        if self.search_due.get().is_none() {
+        if self.search_due.get().is_some() {
+            return;
+        }
+        // Repeated background index updates must not starve a long user query.
+        if self.generation.get() != self.rendered.get() && self.search_error.borrow().is_none() {
+            self.refresh_pending.set(true);
+        } else {
             self.schedule_search(false);
         }
     }
 
     fn schedule_search(&self, reset: bool) {
+        self.refresh_pending.set(false);
         if reset {
             self.offset.set(0);
             self.generation.set(self.generation.get() + 1);
+            self.latest_query
+                .store(self.generation.get(), Ordering::Relaxed);
             self.update_actions();
         }
         self.search_due.set(Some(
@@ -513,6 +601,7 @@ impl App {
             self.search_due.set(None);
             let generation = self.generation.get() + 1;
             self.generation.set(generation);
+            self.latest_query.store(generation, Ordering::Relaxed);
             let _ = self.requests.send((
                 generation,
                 self.search.text().to_string(),
@@ -532,6 +621,9 @@ impl App {
                         self.update_results_panel();
                         self.update_actions();
                     }
+                }
+                if self.refresh_pending.replace(false) {
+                    self.schedule_search(false);
                 }
             }
         }
@@ -898,18 +990,18 @@ async fn picker_path(path: &Path) -> Result<PathBuf> {
 }
 
 fn source_dialog(app: &Rc<App>) {
-    let dialog = gtk::Dialog::builder()
+    let dialog = gtk::Window::builder()
+        .destroy_with_parent(true)
         .title("Добавить источник")
         .transient_for(app.parent())
         .modal(true)
         .default_width(560)
         .build();
-    dialog.add_button("Отмена", gtk::ResponseType::Cancel);
-    let accept = dialog.add_button("Добавить", gtk::ResponseType::Accept);
-    accept.add_css_class("suggested-action");
-    dialog.set_default_response(gtk::ResponseType::Accept);
-    let content = dialog.content_area();
-    content.set_spacing(12);
+    let cancel = button("Отмена", None);
+    let accept = button("Добавить", Some("suggested-action"));
+    dialog.set_default_widget(Some(&accept));
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    dialog.set_child(Some(&content));
     content.set_margin_top(16);
     content.set_margin_bottom(16);
     content.set_margin_start(16);
@@ -951,32 +1043,53 @@ fn source_dialog(app: &Rc<App>) {
             content.append(&mounts);
         }
     }
-    dialog.connect_response({
-        let app = Rc::clone(app);
-        let entry = entry.clone();
-        move |dialog, response| {
-            if response == gtk::ResponseType::Accept {
-                let text = entry.text();
-                if !text.starts_with('/') {
-                    alert(
-                        dialog.upcast_ref(),
-                        "Укажите абсолютный путь",
-                        "Например, /mnt/архивы",
-                    );
-                    return;
-                }
-                if let Err(error) = app.add_path(&text) {
-                    alert(
-                        dialog.upcast_ref(),
-                        "Не удалось добавить источник",
-                        &format!("{error:#}"),
-                    );
-                    return;
-                }
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    actions.set_halign(gtk::Align::End);
+    actions.append(&cancel);
+    actions.append(&accept);
+    content.append(&actions);
+    cancel.connect_clicked(glib::clone!(
+        #[weak]
+        dialog,
+        move |_| dialog.close()
+    ));
+    let keys = gtk::EventControllerKey::new();
+    keys.connect_key_pressed(glib::clone!(
+        #[weak]
+        dialog,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
+        move |_, key, _, _| {
+            if key == gtk::gdk::Key::Escape {
+                dialog.close();
+                return glib::Propagation::Stop;
             }
-            dialog.close();
+            glib::Propagation::Proceed
         }
-    });
+    ));
+    dialog.add_controller(keys);
+    accept.connect_clicked(glib::clone!(
+        #[weak]
+        dialog,
+        #[weak]
+        app,
+        #[weak]
+        entry,
+        move |_| {
+            let text = entry.text();
+            if !text.starts_with('/') {
+                alert(&dialog, "Укажите абсолютный путь", "Например, /mnt/архивы");
+            } else if let Err(error) = app.add_path(&text) {
+                alert(
+                    &dialog,
+                    "Не удалось добавить источник",
+                    &format!("{error:#}"),
+                );
+            } else {
+                dialog.close();
+            }
+        }
+    ));
     GtkWindowExt::set_focus(&dialog, Some(&entry));
     dialog.present();
 }
@@ -985,34 +1098,32 @@ fn save_dialog(app: &Rc<App>) {
     let Some(hit) = app.selected_hit() else {
         return;
     };
-    let dialog = gtk::FileChooserNative::new(
-        Some("Извлечь файл"),
-        Some(app.parent()),
-        gtk::FileChooserAction::Save,
-        Some("Извлечь"),
-        Some("Отмена"),
-    );
-    dialog.set_current_name(archive_search::member_basename(&hit.member));
-    dialog.connect_response({
-        let app = Rc::clone(app);
-        move |dialog, response| {
-            let destination = (response == gtk::ResponseType::Accept)
-                .then(|| dialog.file())
-                .flatten();
-            dialog.destroy();
-            if destination.is_some() {
-                app.action(hit.clone(), destination);
+    let dialog = gtk::FileDialog::builder()
+        .title("Извлечь файл")
+        .accept_label("Извлечь")
+        .initial_name(archive_search::member_basename(&hit.member))
+        .modal(true)
+        .build();
+    let app = Rc::clone(app);
+    glib::spawn_future_local(async move {
+        match dialog.save_future(Some(app.parent())).await {
+            Ok(destination) if !app.shutdown.get() => app.action(hit, Some(destination)),
+            Err(error)
+                if !error.matches(gtk::DialogError::Dismissed)
+                    && !error.matches(gtk::DialogError::Cancelled) =>
+            {
+                app.failure("Не удалось выбрать файл", error)
             }
+            _ => {}
         }
     });
-    dialog.show();
 }
 
 fn result_column(view: &gtk::ColumnView, title: &str, file: bool) {
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(|_, item| {
         let item = item.downcast_ref::<gtk::ListItem>().expect("list item");
-        let cell = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        let cell = gtk::Box::new(gtk::Orientation::Vertical, 4);
         cell.add_css_class("result-cell");
         for class in ["heading", "dim-label"] {
             let text = label("", Some(class));
@@ -1039,12 +1150,30 @@ fn result_column(view: &gtk::ColumnView, title: &str, file: bool) {
             .last_child()
             .and_downcast::<gtk::Label>()
             .expect("path");
+        if !file {
+            name.remove_css_class("heading");
+        }
         name.set_text(
             path.file_name()
                 .and_then(|v| v.to_str())
                 .unwrap_or_default(),
         );
         let parent = path.parent().and_then(|v| v.to_str()).unwrap_or_default();
+        let parent = if file && parent.is_empty() {
+            "В корне ZIP"
+        } else if !file {
+            let base = Path::new(&hit.source_path)
+                .parent()
+                .unwrap_or(Path::new("/"));
+            Path::new(parent)
+                .strip_prefix(base)
+                .ok()
+                .and_then(Path::to_str)
+                .filter(|text| !text.is_empty())
+                .unwrap_or(parent)
+        } else {
+            parent
+        };
         if !file && hit.state != ONLINE {
             location.set_text(&format!("{} · {parent}", status_text(hit.state)));
         } else {
@@ -1073,7 +1202,8 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
     let snapshots = database.with_file_name("snapshots.sqlite");
     let legacy =
         archive_search::catalog::previous_databases(&glib::user_data_dir(), &glib::home_dir());
-    let disk_store = archive_search::catalog::open_snapshots(&mut db, &snapshots, &legacy)?;
+    let (disk_store, import_warning) =
+        archive_search::catalog::open_snapshots_with_warning(&mut db, &snapshots, &legacy)?;
     let cache = glib::user_cache_dir().join(APP_ID);
     fs::create_dir_all(&cache)?;
     let scratch = Builder::new().prefix("session-").tempdir_in(&cache)?;
@@ -1090,7 +1220,8 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
-    let (requests, results) = search_worker(database.clone());
+    let latest_query = Arc::new(AtomicU64::new(0));
+    let (requests, results) = search_worker(database.clone(), Arc::clone(&latest_query));
 
     let window = gtk::ApplicationWindow::builder()
         .application(application)
@@ -1133,9 +1264,10 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
 
     let outer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    sidebar.set_size_request(190, -1);
+    sidebar.set_size_request(230, -1);
+    sidebar.set_hexpand(false);
     sidebar.add_css_class("source-pane");
-    let side_title = label("Источники", Some("heading"));
+    let side_title = label("ИСТОЧНИКИ", Some("heading"));
     sidebar.append(&side_title);
     let source_list = gtk::ListBox::new();
     source_list.add_css_class("navigation-sidebar");
@@ -1150,7 +1282,8 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
         .build();
     sidebar.append(&source_scroll);
     let source_actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    let add = button("Добавить…", Some("suggested-action"));
+    let add = button("Добавить…", None);
+    add.set_hexpand(true);
     let remove = gtk::Button::from_icon_name("list-remove-symbolic");
     remove.set_tooltip_text(Some("Убрать выбранный источник"));
     remove.update_property(&[gtk::accessible::Property::Label(
@@ -1158,7 +1291,7 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
     )]);
     remove.set_sensitive(false);
     source_actions.append(&add);
-    let by_path = gtk::Button::from_icon_name("edit-symbolic");
+    let by_path = gtk::Button::with_label("/…");
     by_path.set_tooltip_text(Some("Ввести путь или выбрать смонтированный диск"));
     by_path.update_property(&[gtk::accessible::Property::Label(
         "Ввести путь или выбрать диск",
@@ -1170,15 +1303,18 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
     let main = gtk::Box::new(gtk::Orientation::Vertical, 12);
     main.set_hexpand(true);
     main.add_css_class("workspace");
-    let search_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let heading = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let title = label("Найти файл", Some("page-title"));
+    title.set_hexpand(true);
+    heading.append(&title);
+    let scan_button = button("Обновить индекс ZIP", None);
+    heading.append(&scan_button);
+    main.append(&heading);
     let search = gtk::SearchEntry::builder()
         .placeholder_text("Имя, путь или расширение файла")
         .hexpand(true)
         .build();
-    let scan_button = button("Обновить индекс ZIP", None);
-    search_row.append(&search);
-    search_row.append(&scan_button);
-    main.append(&search_row);
+    main.append(&search);
     let archive_chip = button("", None);
     archive_chip.set_halign(gtk::Align::Start);
     archive_chip.set_visible(false);
@@ -1189,11 +1325,12 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
     selection.set_can_unselect(true);
     let view = gtk::ColumnView::new(Some(selection.clone()));
     view.set_show_row_separators(true);
+    view.add_css_class("archive-results");
     result_column(&view, "Файл в архиве", true);
-    result_column(&view, "ZIP и расположение", false);
+    result_column(&view, "Где найден", false);
     let scroll = gtk::ScrolledWindow::builder()
         .vexpand(true)
-        .has_frame(true)
+        .has_frame(false)
         .child(&view)
         .build();
     let empty = gtk::Box::new(gtk::Orientation::Vertical, 10);
@@ -1300,9 +1437,11 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
         action_running: Cell::new(false),
         offset: Cell::new(0),
         generation: Cell::new(0),
+        latest_query,
         rendered: Cell::new(0),
         more: Cell::new(false),
         search_due: Cell::new(None),
+        refresh_pending: Cell::new(false),
         requests,
         results,
         shutdown: Cell::new(false),
@@ -1399,32 +1538,28 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
             let Some(id) = app.selected_source() else {
                 return;
             };
-            let dialog = gtk::MessageDialog::builder()
-                .transient_for(app.parent())
+            let dialog = gtk::AlertDialog::builder()
                 .modal(true)
-                .text("Убрать источник?")
-                .secondary_text(
-                    "Его записи в индексе и снимки будут удалены. Файлы на диске сохранятся.",
-                )
+                .message("Убрать источник?")
+                .detail("Его записи в индексе и снимки будут удалены. Файлы на диске сохранятся.")
+                .buttons(["Отмена", "Убрать"])
+                .cancel_button(0)
+                .default_button(0)
                 .build();
-            dialog.add_button("Отмена", gtk::ResponseType::Cancel);
-            dialog.add_button("Убрать", gtk::ResponseType::Accept);
-            dialog.set_default_response(gtk::ResponseType::Cancel);
-            dialog.connect_response(move |dialog, response| {
-                if response == gtk::ResponseType::Accept {
-                    if let Some(mut job) = app.scans.borrow_mut().remove(&id) {
-                        job.stop();
-                    }
-                    app.queue.borrow_mut().retain(|queued| *queued != id);
-                    if let Err(error) = archive_search::catalog::remove_source(&app.db, id)
-                        .and_then(|_| app.source_model(None))
-                    {
-                        app.failure("Источник не удалён", error);
-                    }
+            glib::spawn_future_local(async move {
+                if dialog.choose_future(Some(app.parent())).await != Ok(1) {
+                    return;
                 }
-                dialog.close();
+                if let Some(mut job) = app.scans.borrow_mut().remove(&id) {
+                    job.stop();
+                }
+                app.queue.borrow_mut().retain(|queued| *queued != id);
+                if let Err(error) = archive_search::catalog::remove_source(&app.db, id)
+                    .and_then(|_| app.source_model(None))
+                {
+                    app.failure("Источник не удалён", error);
+                }
             });
-            dialog.present();
         }
     });
     app.scan_button.connect_clicked({
@@ -1432,7 +1567,7 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
         move |_| {
             let Some(app) = app.upgrade() else { return };
             let result = if app.scans.borrow().is_empty() && app.queue.borrow().is_empty() {
-                app.all_sources()
+                app.all_sources(false)
             } else {
                 app.stop_scans();
                 Ok(())
@@ -1520,6 +1655,7 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
         move |_| {
             if let Some(app) = app.upgrade() {
                 app.shutdown.set(true);
+                app.latest_query.store(u64::MAX, Ordering::Relaxed);
                 app.stop_scans();
             }
             glib::Propagation::Proceed
@@ -1527,6 +1663,13 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
     });
     app.window.present();
     let _ = app.search.grab_focus();
+    if let Some(detail) = import_warning {
+        alert(
+            app.parent(),
+            "Не удалось перенести одну из старых баз",
+            &format!("Исходный файл сохранён. Поиск ZIP доступен.\n{detail}"),
+        );
+    }
     let state = Rc::clone(&app);
     glib::timeout_add_local(Duration::from_millis(100), move || {
         let app = &state;
@@ -1662,6 +1805,16 @@ mod tests {
             .borrow_mut()
             .pop_front()
             .context("Missing source")?;
+        let toggle = app.source_rows.borrow()[0].automatic.clone();
+        assert!(toggle.is_active());
+        toggle.set_active(false);
+        app.all_sources(true)?;
+        assert!(app.queue.borrow().is_empty());
+        app.all_sources(false)?;
+        assert_eq!(app.queue.borrow_mut().pop_front(), Some(id));
+        toggle.set_active(true);
+        app.all_sources(true)?;
+        assert_eq!(app.queue.borrow_mut().pop_front(), Some(id));
         let mut archive_db = archive_search::database(&app.database)?;
         let heartbeat = fixture.path().join("heartbeat");
         archive_search::scan(&mut archive_db, id, None, &heartbeat)?;
@@ -1713,6 +1866,12 @@ mod tests {
                 })
                 .is_some()
         });
+        assert!(
+            widget(&app.space.body, |label: &gtk::Label| {
+                label.has_css_class("title-3") && label.text().starts_with('+')
+            })
+            .is_some()
+        );
         preview(&app.window, "space.png")?;
         let filter = widget(&app.space.body, |_: &gtk::SearchEntry| true).unwrap();
         filter.set_text("проект *.bin");
@@ -1754,6 +1913,18 @@ mod tests {
         assert!(!app.open.is_sensitive());
         assert!(!app.extract.is_sensitive());
         assert_eq!(app.hits.n_items(), 1);
+        source_dialog(&app);
+        let dialog = gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|window| window.downcast::<gtk::Window>().ok())
+            .find(|window| window.title().as_deref() == Some("Добавить источник"))
+            .context("Missing manual source dialog")?;
+        widget(&dialog, |b: &gtk::Button| {
+            b.label().as_deref() == Some("Отмена")
+        })
+        .unwrap()
+        .emit_clicked();
+        assert!(!dialog.is_visible());
         app.window.close();
         Ok(())
     }
