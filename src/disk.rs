@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use crate::report::{Rules, Stats};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io;
@@ -7,6 +8,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 pub const HOST_ROOT: &str = "/run/host/root";
 
@@ -14,6 +16,37 @@ pub const HOST_ROOT: &str = "/run/host/root";
 pub struct Disk {
     pub path: PathBuf,
     pub device: String,
+    pub kind: String,
+    pub inside: PathBuf,
+    pub space: Option<Space>,
+    pub mount_id: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct Drive {
+    pub name: String,
+    pub volumes: Vec<Disk>,
+    pub inactive: Vec<String>,
+}
+
+impl Disk {
+    pub fn description(&self) -> String {
+        let volume = if self.kind == "btrfs" {
+            format!("Btrfs · подтом {}", self.inside.display())
+        } else {
+            self.kind.clone()
+        };
+        let place = match self.path.to_str() {
+            Some("/") => "Система (/)".into(),
+            Some("/home") => "Домашние папки (/home)".into(),
+            _ => self.path.display().to_string(),
+        };
+        format!("{place} · {} · {volume}", self.device)
+    }
+
+    pub fn still_mounted(&self) -> bool {
+        Root::open(&self.path).is_ok_and(|root| root.stat.stx_mnt_id == self.mount_id)
+    }
 }
 
 #[derive(Debug)]
@@ -114,12 +147,128 @@ pub fn disks() -> io::Result<Vec<Disk>> {
                 disks.push(Disk {
                     path,
                     device: mount.device,
+                    kind: mount.kind,
+                    inside: mount.inside,
+                    mount_id: mount.id,
+                    space: root.space().ok(),
                 });
             }
         }
     }
     disks.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(disks)
+}
+
+// Follow device-mapper only when it has a single backing device. A RAID or
+// multi-disk volume must not be attributed to an arbitrary physical drive.
+fn backing(sys: &Path, name: &str) -> String {
+    let mut current = name.to_owned();
+    for _ in 0..16 {
+        let Ok(entries) = fs::read_dir(sys.join(&current).join("slaves")) else {
+            break;
+        };
+        let slaves: Vec<_> = entries.flatten().map(|e| e.file_name()).collect();
+        if slaves.len() != 1 {
+            break;
+        }
+        current = slaves[0].to_string_lossy().into_owned();
+    }
+    current
+}
+
+fn physical(sys: &Path, name: &str) -> String {
+    let path = sys.join(name);
+    if path.join("partition").exists() {
+        if let Ok(real) = fs::canonicalize(&path) {
+            if let Some(parent) = real.parent().and_then(Path::file_name) {
+                return parent.to_string_lossy().into_owned();
+            }
+        }
+    }
+    name.to_owned()
+}
+
+pub fn drives() -> io::Result<Vec<Drive>> {
+    Ok(group_drives(disks()?, Path::new("/sys/class/block")))
+}
+
+fn group_drives(disks: Vec<Disk>, sys: &Path) -> Vec<Drive> {
+    let mut aliases = HashMap::new();
+    let mut partitions = Vec::new();
+    for entry in fs::read_dir(sys).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Ok(map) = fs::read_to_string(entry.path().join("dm/name")) {
+            aliases.insert(format!("/dev/mapper/{}", map.trim()), name.clone());
+        }
+        if entry.path().join("partition").exists()
+            || (entry.path().join("device").exists() && !name.starts_with("sr"))
+        {
+            partitions.push(name);
+        }
+    }
+    let mut groups = BTreeMap::<String, Drive>::new();
+    let mut active = HashSet::new();
+    for volume in disks {
+        let node = aliases
+            .get(&volume.device)
+            .map(String::as_str)
+            .unwrap_or_else(|| {
+                volume
+                    .device
+                    .strip_prefix("/dev/")
+                    .unwrap_or(&volume.device)
+            });
+        if node.contains('/') || matches!(node, "." | "..") {
+            groups
+                .entry("Другие тома".into())
+                .or_default()
+                .volumes
+                .push(volume);
+            continue;
+        }
+        let leaf = backing(sys, node);
+        let parent = physical(sys, &leaf);
+        active.insert(leaf);
+        let group = groups.entry(parent).or_default();
+        if !group
+            .volumes
+            .iter()
+            .any(|other| other.device == volume.device && other.inside == volume.inside)
+        {
+            group.volumes.push(volume);
+        }
+    }
+    for name in &partitions {
+        if active.contains(name) {
+            continue;
+        }
+        let parent = physical(sys, name);
+        if &parent == name
+            && partitions
+                .iter()
+                .any(|n| n != name && physical(sys, n) == parent)
+        {
+            continue;
+        }
+        groups
+            .entry(parent)
+            .or_default()
+            .inactive
+            .push(format!("/dev/{name}"));
+    }
+    let mut drives = Vec::new();
+    for (name, mut group) in groups {
+        let model = fs::read_to_string(sys.join(&name).join("device/model")).unwrap_or_default();
+        group.name = if model.trim().is_empty() {
+            name
+        } else {
+            format!("{} · {name}", model.trim())
+        };
+        group.inactive.sort();
+        drives.push(group);
+    }
+    drives.sort_by_key(|drive| drive.volumes.is_empty());
+    drives
 }
 
 fn hex_path(path: &Path) -> String {
@@ -269,7 +418,7 @@ pub fn root_key(path: &Path) -> io::Result<RootKey> {
     Root::open(path)?.key()
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Space {
     pub available: u64,
     pub total: u64,
@@ -291,6 +440,7 @@ pub struct Progress {
 
 #[derive(Debug, Default)]
 pub struct Report {
+    pub stats: Stats,
     pub skipped: u64,
     pub first_error: Option<String>,
     pub bytes: u64,
@@ -300,6 +450,8 @@ pub struct Report {
 impl Report {
     fn skip(&mut self, path: &Path, error: io::Error) {
         self.skipped += 1;
+        let error = anyhow::Error::from(error);
+        self.stats.problem(path, &error);
         if self.first_error.is_none() {
             self.first_error = Some(format!("{} — {error}", path.display()));
         }
@@ -337,6 +489,7 @@ fn unavailable(path: &Path) -> io::Error {
 }
 
 pub fn walk(
+    rules: &Rules,
     path: &Path,
     expected: &str,
     excluded: Option<(u32, u32, u64)>,
@@ -350,8 +503,11 @@ pub fn walk(
     if before.fingerprint() != expected {
         return Err(unavailable(path));
     }
+    let started = Instant::now();
     let scope = mount_scope(&root.mapped, before.mount_id)?;
     let mut context = Walk {
+        rules,
+        base: path,
         mount_id: before.mount_id,
         device: before.device,
         excluded,
@@ -377,13 +533,16 @@ pub fn walk(
     check_cancel(cancelled)?;
     (context.progress)(&context.current);
     context.report.bytes = bytes;
-    context.report.scope = scope;
+    context.report.scope = scope + &rules.scope();
+    context.report.stats.elapsed = started.elapsed();
     Ok(context.report)
 }
 
 type Recorder<'a> = dyn FnMut(Event<'_>) -> io::Result<()> + 'a;
 
 struct Walk<'a> {
+    base: &'a Path,
+    rules: &'a Rules,
     mount_id: u64,
     device: (u32, u32),
     excluded: Option<(u32, u32, u64)>,
@@ -404,7 +563,7 @@ pub fn directory_identity(path: &Path) -> io::Result<(u32, u32, u64)> {
 
 impl Walk<'_> {
     fn skip(&mut self, path: &Path, error: io::Error) -> io::Result<()> {
-        self.report.skip(path, error);
+        self.report.skip(&self.base.join(path), error);
         (self.record)(Event::Gap(path))
     }
 
@@ -422,6 +581,7 @@ impl Walk<'_> {
         let links_before = self.link_entries;
         let mut bytes = info.stx_blocks.saturating_mul(512);
         self.count(bytes);
+        self.report.stats.directories += 1;
         let entries = fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()));
         let mut names = Vec::new();
         match entries {
@@ -441,6 +601,10 @@ impl Walk<'_> {
         for name in names {
             check_cancel(self.cancelled)?;
             let child = path.join(&name);
+            if self.rules.matches(&child) {
+                self.report.stats.exclude(&self.base.join(&child));
+                continue;
+            }
             let info = match stat(dir, &name) {
                 Ok(info) => info,
                 Err(error) => {
@@ -451,6 +615,7 @@ impl Walk<'_> {
             if info.stx_mnt_id != self.mount_id
                 || (info.stx_dev_major, info.stx_dev_minor) != self.device
             {
+                self.report.stats.mount(&self.base.join(&child));
                 continue;
             }
             let identity = (info.stx_dev_major, info.stx_dev_minor, info.stx_ino);
@@ -477,6 +642,13 @@ impl Walk<'_> {
                     }
                 }
                 mode if mode == libc::S_IFREG as u16 => {
+                    self.report.stats.files += 1;
+                    if child
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+                    {
+                        self.report.stats.archives += 1;
+                    }
                     let linked = info.stx_nlink > 1;
                     self.link_entries += u64::from(linked);
                     let allocated = if !linked || self.hard_links.insert(info.stx_ino) {
@@ -536,4 +708,51 @@ pub fn reveal(path: &Path, relative: &Path, expected: &str) -> io::Result<PathBu
         visible.push(name);
     }
     Ok(visible)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn groups_partitions_and_btrfs_subvolumes_without_duplicate_bind_mounts() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let sys = temp.path().join("block");
+        let device = temp.path().join("devices/nvme0n1");
+        fs::create_dir_all(&sys)?;
+        fs::create_dir_all(device.join("device"))?;
+        symlink(&device, sys.join("nvme0n1"))?;
+        for n in ["nvme0n1p1", "nvme0n1p2", "nvme0n1p3"] {
+            fs::create_dir(device.join(n))?;
+            fs::write(device.join(n).join("partition"), b"1")?;
+            symlink(device.join(n), sys.join(n))?;
+        }
+        fs::create_dir_all(sys.join("dm-0/slaves"))?;
+        fs::create_dir(sys.join("dm-0/dm"))?;
+        fs::write(sys.join("dm-0/dm/name"), b"fedora\n")?;
+        symlink(sys.join("nvme0n1p3"), sys.join("dm-0/slaves/nvme0n1p3"))?;
+        let volume = |path: &str, inside: &str, dev: &str| Disk {
+            path: path.into(),
+            device: dev.to_owned(),
+            kind: "btrfs".into(),
+            inside: inside.into(),
+            mount_id: 1,
+            space: None,
+        };
+        let volumes = vec![
+            volume("/", "/root", "/dev/mapper/fedora"),
+            volume("/home", "/home", "/dev/mapper/fedora"),
+            volume("/duplicate", "/home", "/dev/mapper/fedora"),
+            volume("/boot", "/", "/dev/nvme0n1p1"),
+            volume("/usb", "/", "/dev/sdb1"),
+        ];
+        let groups = group_drives(volumes, &sys);
+        assert_eq!(groups.len(), 2);
+        let system = groups.iter().find(|g| g.name == "nvme0n1").unwrap();
+        assert_eq!(system.volumes.len(), 3);
+        assert_eq!(system.inactive, ["/dev/nvme0n1p2"]);
+        assert!(system.volumes[1].description().contains("подтом /home"));
+        Ok(())
+    }
 }

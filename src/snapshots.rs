@@ -92,6 +92,9 @@ impl Store {
                  issue TEXT,
                  scope TEXT NOT NULL DEFAULT ''
              );
+             CREATE TABLE IF NOT EXISTS scan_reports (
+                 owner INTEGER PRIMARY KEY REFERENCES snapshots(id) ON DELETE CASCADE, body TEXT NOT NULL
+             );
              CREATE INDEX IF NOT EXISTS by_source ON snapshots (source, id DESC);
              CREATE TABLE IF NOT EXISTS entries (
                  snapshot INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
@@ -185,10 +188,31 @@ impl Store {
             .optional()?)
     }
 
+    pub fn report(&self, snapshot: i64) -> rusqlite::Result<Option<String>> {
+        crate::report::read(&self.db, snapshot)
+    }
+
     pub fn scan(
         &mut self,
         source: &Source,
         excluded: Option<(u32, u32, u64)>,
+        cancelled: &AtomicBool,
+        progress: impl FnMut(&scan::Progress),
+    ) -> Result<scan::Report> {
+        self.scan_with_rules(
+            source,
+            excluded,
+            &crate::report::Rules::default(),
+            cancelled,
+            progress,
+        )
+    }
+
+    pub fn scan_with_rules(
+        &mut self,
+        source: &Source,
+        excluded: Option<(u32, u32, u64)>,
+        rules: &crate::report::Rules,
         cancelled: &AtomicBool,
         progress: impl FnMut(&scan::Progress),
     ) -> Result<scan::Report> {
@@ -205,6 +229,7 @@ impl Store {
                 "INSERT OR IGNORE INTO gaps(snapshot, path, lower, upper) VALUES (?, ?, ?, ?)",
             )?;
             scan::walk(
+                rules,
                 &source.path,
                 &source.fingerprint,
                 excluded,
@@ -251,6 +276,7 @@ impl Store {
                 id
             ],
         )?;
+        report.stats.save(&tx, id)?;
         if report.skipped == 0 {
             tx.execute(
                 "DELETE FROM snapshots WHERE source = ?1 AND

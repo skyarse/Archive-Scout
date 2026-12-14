@@ -286,6 +286,12 @@ fn partial_scan_only_preserves_unreadable_subtree() -> Result<()> {
     assert_eq!(saved.len(), 1);
     if denied {
         assert_eq!(saved[0].state, PARTIAL);
+        let body = archive_search::report::read(&db, id)?.unwrap();
+        assert!(
+            body.contains("Нет доступа: 1")
+                && body.contains("Ошибок: 0")
+                && body.contains("private")
+        );
     }
     Ok(())
 }
@@ -326,5 +332,61 @@ fn alias_root_works_for_both_views_even_when_disconnected() -> Result<()> {
     let (hits, _) = search_scoped(&db, "", &scope, 0)?;
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].state, OFFLINE);
+    Ok(())
+}
+
+#[test]
+fn archive_reports_distinguish_errors_from_exclusions_and_are_replaced() -> Result<()> {
+    use archive_search::report;
+    let temp = tempdir()?;
+    let root = temp.path().join("files");
+    fs::create_dir_all(root.join("hidden"))?;
+    let archive = root.join("hidden/a.zip");
+    write_zip(&archive, &[("file.txt", "contents")])?;
+    fs::write(root.join("bad.zip"), b"not an archive")?;
+    let path = temp.path().join("index.sqlite");
+    let mut db = initialize(&path)?;
+    let id = add_source(&db, root.to_str().unwrap())?;
+    let beat = temp.path().join("beat");
+    scan(&mut db, id, None, &beat)?;
+    let body = report::read(&db, id)?.unwrap();
+    assert!(body.contains("Ошибок: 1") && body.contains("bad.zip"));
+    assert!(body.contains("ZIP: 2") && body.contains("Нет доступа: 0"));
+    assert_eq!(search(&db, "file.txt", 0)?.0.len(), 1);
+    report::set_exclusions(&db, id, "hidden")?;
+    assert!(report::set_exclusions(&db, id, "../files").is_err());
+    assert!(report::set_exclusions(&db, id, "/outside").is_err());
+    fs::remove_file(root.join("bad.zip"))?;
+    drop(db);
+    let mut db = initialize(&path)?;
+    assert_eq!(report::exclusions(&db, id)?, "hidden");
+    scan(&mut db, id, None, &beat)?;
+    let body = report::read(&db, id)?.unwrap();
+    assert!(body.contains("Исключено по правилам: 1") && !body.contains("bad.zip"));
+    assert!(body.contains("hidden"));
+    assert!(search(&db, "file.txt", 0)?.0.is_empty());
+    assert!(archive.is_file());
+    db.execute("DELETE FROM sources WHERE id=?", [id])?;
+    assert!(report::read(&db, id)?.is_none());
+    assert_eq!(report::exclusions(&db, id)?, "");
+    Ok(())
+}
+
+#[test]
+fn stale_disk_selection_does_not_add_any_mounts() -> Result<()> {
+    use archive_search::{catalog, disk, sources};
+    let temp = tempdir()?;
+    let db = initialize(&temp.path().join("index.sqlite"))?;
+    let root = disk::disks()?
+        .into_iter()
+        .find(|d| d.path == Path::new("/"))
+        .unwrap();
+    let mut changed = root.clone();
+    changed.mount_id = u64::MAX;
+    assert!(catalog::add_volumes(&db, &[root.clone(), changed]).is_err());
+    assert!(sources(&db)?.is_empty());
+    let first = catalog::add_volumes(&db, std::slice::from_ref(&root))?;
+    assert_eq!(first, catalog::add_volumes(&db, &[root])?);
+    assert_eq!(sources(&db)?.len(), 1);
     Ok(())
 }

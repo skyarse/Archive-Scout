@@ -83,6 +83,9 @@ pub struct SpaceView {
     on_archive: RefCell<Option<ArchiveAction>>,
     window: gtk::ApplicationWindow,
     database: PathBuf,
+    index: PathBuf,
+    report: gtk::Button,
+    displayed: Cell<Option<i64>>,
     store: Store,
     start: gtk::Button,
     cancel: gtk::Button,
@@ -117,6 +120,7 @@ impl SpaceView {
         window: &gtk::ApplicationWindow,
         sidebar: &impl IsA<gtk::Widget>,
         database: PathBuf,
+        index: PathBuf,
         store: Store,
     ) -> Rc<Self> {
         let body = vertical(12);
@@ -126,7 +130,12 @@ impl SpaceView {
         heading.add_css_class("page-title");
         heading.set_hexpand(true);
         controls.append(&heading);
-        let start = gtk::Button::with_label("Сделать снимок");
+        let report = gtk::Button::with_label("Отчёт");
+        controls.append(&report);
+        let start = gtk::Button::with_label("Проанализировать диск");
+        start.set_tooltip_text(Some(
+            "Сохранить размеры папок и файлов для сравнения. Данные не копируются.",
+        ));
         start.add_css_class("suggested-action");
         let cancel = gtk::Button::with_label("Отменить");
         cancel.set_visible(false);
@@ -242,6 +251,9 @@ impl SpaceView {
             body,
             sidebar: sidebar.clone().upcast(),
             database,
+            index,
+            report,
+            displayed: Cell::new(None),
             store,
             selected_path: Default::default(),
             selected_source: Default::default(),
@@ -326,6 +338,30 @@ impl SpaceView {
             move |_| {
                 ui.position.borrow_mut().page = 0;
                 ui.refresh();
+            }
+        ));
+        self.report.connect_clicked(glib::clone!(
+            #[weak(rename_to=ui)]
+            self,
+            move |_| {
+                let Some(id) = ui.displayed.get() else { return };
+                let text = match ui.store.report(id) {
+                    Ok(Some(text)) => text,
+                    Ok(None) => "Для этого старого снимка нет подробного отчёта. Повторите анализ."
+                        .to_owned(),
+                    Err(e) => return ui.error("Не удалось открыть отчёт", &e.to_string()),
+                };
+                let root = ui.selected_path.borrow().clone().unwrap_or_default();
+                super::panels::show_report(
+                    ui.window.upcast_ref(),
+                    "Отчёт об анализе диска",
+                    &format!("{}\n{}\n\n{text}", root.display(), ui.dates.text()),
+                    glib::clone!(
+                        #[weak]
+                        ui,
+                        move || ui.start_scan()
+                    ),
+                );
             }
         ));
         self.start.connect_clicked(glib::clone!(
@@ -478,6 +514,8 @@ impl SpaceView {
         let has_source = self.selected_path.borrow().is_some();
         let busy = self.busy.borrow().is_some();
         self.start.set_sensitive(has_source && !busy);
+        self.displayed.set(None);
+        self.report.set_sensitive(false);
         self.filter.set_sensitive(has_source);
         self.prev.set_visible(false);
         self.next.set_visible(false);
@@ -505,9 +543,9 @@ impl SpaceView {
         self.path.set_tooltip_text(None);
         let Some(source) = source else {
             self.empty.set_text(if has_source {
-                "Сделайте первый снимок, чтобы увидеть размеры папок и файлов."
+                "Нажмите «Проанализировать диск». Снимок сохранит размеры папок и файлов без копирования данных. Второй снимок покажет изменения."
             } else {
-                "Выберите диск или папку в списке источников."
+                "Добавьте или выберите диск слева. Анализ покажет размеры папок, а повторная проверка — изменения."
             });
             return;
         };
@@ -557,6 +595,8 @@ impl SpaceView {
                 .set_text("Запустите первое сканирование, чтобы увидеть размеры.");
             return;
         };
+        self.displayed.set(Some(current.id));
+        self.report.set_sensitive(!busy);
         let comparable = baseline
             .as_ref()
             .is_some_and(|prior| prior.scope == current.scope);
@@ -578,7 +618,7 @@ impl SpaceView {
             dates.push_str(&format!("  ·  Предыдущий {kind} {}", date(old.date)));
         }
         if baseline.is_some() && !comparable {
-            dates.push_str("  ·  Точки монтирования изменились");
+            dates.push_str("  ·  Изменились точки монтирования или исключения");
         } else if comparable
             && (viewing_partial || baseline.as_ref().is_some_and(|old| old.skipped != 0))
         {
@@ -848,9 +888,14 @@ impl SpaceView {
         let Some(selected) = self.selected_path.borrow().clone() else {
             return;
         };
-        if self.busy.borrow().is_some() {
+        self.start_batch(vec![(selected, None)]);
+    }
+
+    pub fn start_batch(self: &Rc<Self>, tasks: Vec<(PathBuf, Option<scan::Disk>)>) {
+        if self.busy.borrow().is_some() || tasks.is_empty() {
             return;
         }
+        self.report.set_sensitive(false);
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.replace(Some(Arc::clone(&flag)));
         self.sidebar.set_sensitive(false);
@@ -862,26 +907,68 @@ impl SpaceView {
         self.progress.pulse();
 
         let path = self.database.clone();
-        let latest = Arc::new(Mutex::new(scan::Progress::default()));
+        let index = self.index.clone();
+        let latest = Arc::new(Mutex::new((String::new(), scan::Progress::default())));
         let worker_progress = Arc::clone(&latest);
+        let total = tasks.len();
         let (send, recv) = mpsc::channel();
         std::thread::spawn(move || {
-            let result = Store::open(&path).and_then(|mut store| {
-                let source = match store.source(&selected)? {
-                    Some(source) => source,
-                    None => {
-                        store.add_source(&selected, &path)?;
-                        store
-                            .source(&selected)?
-                            .ok_or_else(|| std::io::Error::other("Источник исчез"))?
+            let mut messages = Vec::new();
+            let mut saved = false;
+            for (i, (selected, disk)) in tasks.into_iter().enumerate() {
+                if flag.load(Ordering::Relaxed) {
+                    messages.push("Анализ остановлен".into());
+                    break;
+                }
+                let title = format!("{} из {} · {}", i + 1, total, selected.display());
+                *worker_progress.lock().unwrap() = (title.clone(), scan::Progress::default());
+                let result = Store::open(&path).and_then(|mut store| {
+                    if disk.as_ref().is_some_and(|disk| !disk.still_mounted()) {
+                        return Err(std::io::Error::other("Диск отключён или изменился").into());
                     }
+                    let db = archive_search::database(&index)?;
+                    let id = db.query_row(
+                        "SELECT id FROM sources WHERE path=?",
+                        [archive_search::text_path(&selected)?],
+                        |row| row.get(0),
+                    )?;
+                    let rules = archive_search::report::Rules::parse(
+                        &selected,
+                        &archive_search::report::exclusions(&db, id)?,
+                    )?;
+                    let source = match store.source(&selected)? {
+                        Some(source) => source,
+                        None => {
+                            store.add_source(&selected, &path)?;
+                            store
+                                .source(&selected)?
+                                .ok_or_else(|| std::io::Error::other("Источник исчез"))?
+                        }
+                    };
+                    let excluded = scan::directory_identity(path.parent().unwrap())?;
+                    store.scan_with_rules(&source, Some(excluded), &rules, &flag, |progress| {
+                        worker_progress.lock().unwrap().1 = progress.clone();
+                    })
+                });
+                let message = match result {
+                    Ok(report) => {
+                        saved = true;
+                        format!(
+                            "{} · Файлов: {} · {}",
+                            report.stats.summary(),
+                            report.stats.files,
+                            format_size(report.bytes)
+                        )
+                    }
+                    Err(error) => error.to_string(),
                 };
-                let excluded = scan::directory_identity(path.parent().unwrap())?;
-                store.scan(&source, Some(excluded), &flag, |progress| {
-                    *worker_progress.lock().unwrap() = progress.clone();
-                })
-            });
-            let _ = send.send(result);
+                messages.push(if total == 1 {
+                    message
+                } else {
+                    format!("{title}\n{message}")
+                });
+            }
+            let _ = send.send((messages.join("\n\n"), saved));
         });
         let ui = Rc::downgrade(self);
         glib::timeout_add_local(Duration::from_millis(110), move || {
@@ -889,18 +976,24 @@ impl SpaceView {
                 return glib::ControlFlow::Break;
             };
             match recv.try_recv() {
-                Ok(Ok(report)) if report.skipped == 0 => ui.finish_scan("Снимок сохранён.", true),
-                Ok(Ok(_)) => ui.finish_scan("Неполный снимок сохранён.", true),
-                Ok(Err(error)) => ui.finish_scan(&error.to_string(), false),
+                Ok((text, saved)) => {
+                    if total == 1 {
+                        ui.finish_scan(&text, saved);
+                    } else {
+                        ui.finish_scan("Результаты доступны отдельно для каждой точки.", saved);
+                        ui.error("Результаты анализа дисков", &text);
+                    }
+                }
                 Err(mpsc::TryRecvError::Disconnected) => ui.finish_scan("Обход прервался.", false),
                 Err(mpsc::TryRecvError::Empty) => {
                     ui.progress.pulse();
                     if ui.cancel.is_sensitive() {
                         let progress = latest.lock().unwrap();
                         ui.status.set_text(&format!(
-                            "Проверено элементов: {}  ·  {}",
-                            progress.items,
-                            format_size(progress.bytes)
+                            "{} · Элементов: {} · {}",
+                            progress.0,
+                            progress.1.items,
+                            format_size(progress.1.bytes)
                         ));
                     }
                     return glib::ControlFlow::Continue;

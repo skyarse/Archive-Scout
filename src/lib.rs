@@ -13,6 +13,7 @@ use zip::ZipArchive;
 pub mod catalog;
 pub mod disk;
 pub mod query;
+pub mod report;
 pub mod snapshots;
 
 use query::fold;
@@ -219,6 +220,12 @@ pub fn initialize(path: &Path) -> Result<Connection> {
             id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT UNIQUE NOT NULL,
             mount TEXT, state INTEGER NOT NULL DEFAULT 0, detail TEXT NOT NULL DEFAULT ''
          );
+         CREATE TABLE IF NOT EXISTS exclusions (
+            source INTEGER PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE, rules TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS scan_reports (
+            owner INTEGER PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE, body TEXT NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS manual_sources (
             source INTEGER PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE
          );
@@ -352,8 +359,26 @@ impl Heartbeat {
     }
 
     fn pulse(&self) -> io::Result<()> {
+        self.update(None)
+    }
+
+    fn update(&self, stats: Option<&report::Stats>) -> io::Result<()> {
         if self.tick.get().elapsed() >= Duration::from_secs(2) {
-            fs::write(&self.path, b"")?;
+            if let Some(stats) = stats {
+                fs::write(
+                    &self.path,
+                    format!(
+                        "Проверено файлов: {} · Папок: {} · ZIP: {}",
+                        stats.files, stats.directories, stats.archives
+                    ),
+                )?;
+            } else {
+                File::options()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)?
+                    .set_modified(std::time::SystemTime::now())?;
+            }
             self.tick.set(Instant::now());
         }
         Ok(())
@@ -411,7 +436,7 @@ fn index_archive(
     logical: &Path,
     physical: &Path,
     heartbeat: &Heartbeat,
-) -> Result<bool> {
+) -> Result<()> {
     let path = text_path(logical)?;
     let current = fingerprint(&fs::symlink_metadata(physical)?);
     let previous: Option<(i64, String, String)> = db
@@ -423,7 +448,7 @@ fn index_archive(
         .optional()?;
     if let Some((_, stamp, error)) = &previous {
         if *stamp == current && error.is_empty() {
-            return Ok(true);
+            return Ok(());
         }
     }
 
@@ -436,7 +461,7 @@ fn index_archive(
                 ON CONFLICT(source,path) DO UPDATE SET error=excluded.error",
                 params![source, path, current, message],
             )?;
-            return Ok(false);
+            return Err(error);
         }
     };
     let transaction = db.transaction()?;
@@ -455,7 +480,7 @@ fn index_archive(
         }
     }
     transaction.commit()?;
-    Ok(true)
+    Ok(())
 }
 
 pub fn scan(
@@ -525,53 +550,69 @@ fn scan_source(
     let mut stack = vec![(logical.clone(), physical.clone())];
     let mut gaps = HashSet::new();
     let mut seen = HashSet::new();
-    let mut failures = 0;
-    let mut bad_archives = 0;
+    let started = Instant::now();
+    let mut stats = report::Stats::default();
+    let rules = report::Rules::parse(Path::new(&path), &report::exclusions(db, source)?)?;
     let mut scanned_root = false;
     fs::write(heartbeat, b"")?;
     let progress = Heartbeat::new(heartbeat);
 
     while let Some((logical_dir, physical_dir)) = stack.pop() {
-        progress.pulse()?;
-        let Ok(directory) = fs::read_dir(&physical_dir) else {
-            gaps.insert(logical_dir);
-            failures += 1;
-            continue;
-        };
-        scanned_root = true;
-        for entry in directory {
-            progress.pulse()?;
-            let Ok(entry) = entry else {
-                gaps.insert(logical_dir.clone());
-                failures += 1;
-                continue;
-            };
-            let physical = entry.path();
-            if excluded.contains(&physical) {
+        progress.update(Some(&stats))?;
+        let directory = match fs::read_dir(&physical_dir) {
+            Ok(dir) => dir,
+            Err(error) => {
+                stats.problem(&logical_dir, &error.into());
+                gaps.insert(logical_dir);
                 continue;
             }
-            let Ok(kind) = entry.file_type() else {
-                gaps.insert(logical_dir.join(entry.file_name()));
-                failures += 1;
-                continue;
+        };
+        scanned_root = true;
+        stats.directories += 1;
+        for entry in directory {
+            progress.update(Some(&stats))?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    stats.problem(&logical_dir, &error.into());
+                    gaps.insert(logical_dir.clone());
+                    continue;
+                }
             };
-            let logical = logical_dir.join(entry.file_name());
+            let file = entry.path();
+            let name = logical_dir.join(entry.file_name());
+            if excluded.contains(&file) {
+                stats.mount(&name);
+                continue;
+            }
+            if rules.matches(name.strip_prefix(&logical)?) {
+                stats.exclude(&name);
+                continue;
+            }
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(error) => {
+                    stats.problem(&name, &error.into());
+                    gaps.insert(name);
+                    continue;
+                }
+            };
             if kind.is_dir() {
-                stack.push((logical, physical));
-            } else if kind.is_file()
-                && physical
+                stack.push((name, file));
+            } else if kind.is_file() {
+                stats.files += 1;
+                if !file
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
-            {
-                let Ok(name) = text_path(&logical) else {
-                    failures += 1;
+                {
                     continue;
-                };
-                seen.insert(name.to_owned());
-                match index_archive(db, source, &logical, &physical, &progress) {
-                    Ok(true) => {}
-                    Ok(false) => bad_archives += 1,
-                    Err(_) => failures += 1,
+                }
+                stats.archives += 1;
+                if let Some(text) = name.to_str() {
+                    seen.insert(text.to_owned());
+                }
+                if let Err(error) = index_archive(db, source, &name, &file, &progress) {
+                    stats.problem(&name, &error);
                 }
             }
         }
@@ -581,7 +622,7 @@ fn scan_source(
         .is_some_and(|current| current.signature == mount.signature);
     let same_root = fs::metadata(&physical)
         .is_ok_and(|meta| meta.dev() == root_meta.dev() && meta.ino() == root_meta.ino());
-    if !scanned_root || !still_mounted || !same_root {
+    if !still_mounted || !same_root {
         return status(
             db,
             source,
@@ -602,8 +643,9 @@ fn scan_source(
         };
         let mut delete = transaction.prepare("DELETE FROM archives WHERE id=?")?;
         for (id, path) in known {
-            progress.pulse()?;
-            if !seen.contains(&path)
+            progress.update(Some(&stats))?;
+            if scanned_root
+                && !seen.contains(&path)
                 && !Path::new(&path)
                     .ancestors()
                     .any(|parent| gaps.contains(parent))
@@ -612,27 +654,26 @@ fn scan_source(
             }
         }
     }
-    let (state, detail) = if failures > 0 {
-        (
-            PARTIAL,
-            format!("Недоступных путей: {failures}. Архивов с ошибками: {bad_archives}"),
-        )
+    stats.elapsed = started.elapsed();
+    stats.save(&transaction, source)?;
+    let (state, detail) = if stats.errors + stats.denied > 0 {
+        (PARTIAL, stats.summary())
     } else {
-        (
-            ONLINE,
-            if bad_archives == 0 {
-                String::new()
-            } else {
-                format!("Архивов с ошибками: {bad_archives}")
-            },
-        )
+        (ONLINE, String::new())
     };
-    transaction.execute(
-        "INSERT INTO last_scan(source,root,updated) VALUES (?,?,unixepoch())
+    if scanned_root {
+        transaction.execute(
+            "INSERT INTO last_scan(source,root,updated) VALUES (?,?,unixepoch())
          ON CONFLICT(source) DO UPDATE SET root=excluded.root, updated=excluded.updated",
-        params![source, text_path(&logical)?],
+            params![source, text_path(&logical)?],
+        )?;
+    }
+    status(
+        &transaction,
+        source,
+        if scanned_root { state } else { OFFLINE },
+        &detail,
     )?;
-    status(&transaction, source, state, &detail)?;
     transaction.commit()?;
     Ok(())
 }

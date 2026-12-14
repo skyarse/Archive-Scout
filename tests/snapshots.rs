@@ -211,6 +211,8 @@ fn unreadable_subtree_never_replaces_success() {
     assert_eq!(snaps.current.unwrap().id, baseline);
     let partial = snaps.partial.unwrap();
     assert_eq!(partial.skipped, 1);
+    let log = store.report(partial.id).unwrap().unwrap();
+    assert!(log.contains("Нет доступа: 1") && log.contains("Ошибок: 0") && log.contains("secret"));
     assert!(partial.issue.unwrap().contains("secret"));
     let files = store
         .rows(partial.id, Some(baseline), None, Sort::Change, 0)
@@ -453,4 +455,39 @@ fn broken_history_does_not_prevent_search_or_new_snapshots() -> anyhow::Result<(
     catalog::remove_source(&index, id)?;
     assert!(store.sources().unwrap().is_empty());
     Ok(())
+}
+
+#[test]
+fn excluded_paths_change_snapshot_scope_without_creating_errors() {
+    use archive_search::report::Rules;
+    let fixture = Fixture::new();
+    fixture.write("a/cache/skipped.bin", 8192);
+    fixture.write("b/cache/keep.bin", 8192);
+    fixture.write("a/ignore/old.zip", 8192);
+    let root = fixture.root();
+    let mut db = Store::open(&fixture.database()).unwrap();
+    let id = db.add_source(&root, &fixture.database()).unwrap();
+    let source = db.source(&root).unwrap().unwrap();
+    let flag = AtomicBool::new(false);
+    let full = db.scan(&source, None, &flag, |_| {}).unwrap();
+    let path = root.join("a/cache");
+    let rules = Rules::parse(&root, &format!("ignore\n{}", path.display())).unwrap();
+    let other = Rules::parse(&root, &format!("{}\nignore\nignore", path.display())).unwrap();
+    assert_eq!(rules.scope(), other.scope());
+    let filtered = db
+        .scan_with_rules(&source, None, &rules, &flag, |_| {})
+        .unwrap();
+    assert_ne!(filtered.scope, full.scope);
+    assert_eq!(filtered.stats.excluded, 2);
+    assert_eq!(filtered.skipped, 0);
+    let snap = db.snapshots(id).unwrap().current.unwrap();
+    let rows = db.rows(snap.id, None, None, Sort::Size, 0).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].path, Path::new("b/cache/keep.bin"));
+    assert!(
+        db.report(snap.id)
+            .unwrap()
+            .unwrap()
+            .contains("Исключено по правилам: 2")
+    );
 }

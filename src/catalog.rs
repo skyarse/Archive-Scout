@@ -98,3 +98,31 @@ pub fn remove_source(index: &Connection, id: i64) -> Result<()> {
     transaction.commit()?;
     Ok(())
 }
+
+/// Register a selection atomically, pinning each mount before the first ZIP scan.
+pub fn add_volumes(index: &Connection, volumes: &[disk::Disk]) -> Result<Vec<i64>> {
+    let mounts = crate::read_mounts()?;
+    let tx = index.unchecked_transaction()?;
+    let mut ids = Vec::new();
+    for volume in volumes {
+        let path = crate::text_path(&volume.path)?;
+        let mapped = disk::host_path(&volume.path);
+        let mount = crate::mount_for(&mounts, &mapped)
+            .filter(|m| m.point == mapped && volume.still_mounted())
+            .with_context(|| {
+                format!("Точка монтирования изменилась — {path}. Обновите список дисков.")
+            })?;
+        let id = add_source(&tx, path)?;
+        let changed = tx.execute(
+            "UPDATE sources SET mount=?1 WHERE id=?2 AND (mount IS NULL OR mount=?1)",
+            rusqlite::params![mount.signature, id],
+        )?;
+        anyhow::ensure!(
+            changed == 1,
+            "По пути {path} уже сохранён другой накопитель"
+        );
+        ids.push(id);
+    }
+    tx.commit()?;
+    Ok(ids)
+}

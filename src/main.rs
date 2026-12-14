@@ -1,4 +1,6 @@
+mod panels;
 mod space_view;
+use archive_search::disk::{Disk, Drive};
 
 use anyhow::{Context, Result};
 use archive_search::{APP_ID, Hit, NEW, OFFLINE, ONLINE, PAGE_SIZE, PARTIAL, SearchScope};
@@ -82,7 +84,7 @@ fn status_text(state: i64) -> &'static str {
     match state {
         ONLINE => "Доступен",
         OFFLINE => "Недоступен · сохранённый индекс",
-        PARTIAL => "Проверка неполная",
+        PARTIAL => "Проверено с пропусками",
         _ => "Ожидает сканирования",
     }
 }
@@ -169,6 +171,12 @@ struct App {
     rebuilding_sources: Cell<bool>,
     archive_filter: RefCell<Option<String>>,
     archive_chip: gtk::Button,
+    drives: RefCell<Vec<Drive>>,
+    device_status: gtk::Button,
+    device_list: gtk::Box,
+    refresh_devices: gtk::Button,
+    report: gtk::Button,
+    rules: gtk::Button,
     source_list: gtk::ListBox,
     source_rows: RefCell<Vec<SourceRow>>,
     scan_button: gtk::Button,
@@ -275,6 +283,11 @@ impl App {
                 .file_name()
                 .and_then(|v| v.to_str())
                 .unwrap_or(&source.path);
+            let name = match source.path.as_str() {
+                "/" => "Система (/)",
+                "/home" => "Домашние папки (/home)",
+                _ => name,
+            };
             let path = label(name, Some("source-name"));
             path.set_ellipsize(gtk::pango::EllipsizeMode::Start);
             path.set_tooltip_text(Some(&source.path));
@@ -323,7 +336,6 @@ impl App {
         self.source_list.select_row(Some(&selection));
         self.rebuilding_sources.set(false);
         self.scope_changed();
-        self.source_status()?;
         Ok(())
     }
 
@@ -354,7 +366,7 @@ impl App {
                     }
                 } else if queue.contains(id) && source.state == NEW {
                     "В очереди"
-                } else if source.state == ONLINE && !source.detail.is_empty() {
+                } else if matches!(source.state, PARTIAL | ONLINE) && !source.detail.is_empty() {
                     &source.detail
                 } else {
                     status_text(source.state)
@@ -372,7 +384,7 @@ impl App {
                     }
                     _ => text.to_owned(),
                 };
-                label.set_text(&message);
+                label.set_text(&format!("ZIP · {message}"));
                 label.set_tooltip_text(Some(if source.detail.is_empty() {
                     &message
                 } else {
@@ -384,14 +396,35 @@ impl App {
         self.scan_button.set_label(if active {
             "Остановить"
         } else {
-            "Обновить индекс ZIP"
+            "Проверить архивы"
         });
         self.scan_button.set_sensitive(!sources.is_empty());
-        self.scan_status.set_text(if active {
-            "Сканирование источников…"
+        self.report.set_sensitive(!sources.is_empty() && !active);
+        let selected = self.selected_source();
+        let problems = sources
+            .values()
+            .filter(|s| selected.is_none_or(|id| id == s.id) && s.state == PARTIAL)
+            .collect::<Vec<_>>();
+        let message = if active {
+            let progress = scans
+                .values()
+                .filter_map(|job| fs::read_to_string(job.files.path().join("heartbeat")).ok())
+                .find(|s| !s.is_empty());
+            progress.unwrap_or_else(|| {
+                format!(
+                    "Проверяем архивы · В работе: {} · В очереди: {}",
+                    scans.len(),
+                    queue.len()
+                )
+            })
+        } else if problems.len() == 1 {
+            format!("{} · Подробнее в отчёте ZIP", problems[0].detail)
+        } else if !problems.is_empty() {
+            format!("С пропусками: {} · Подробнее в отчёте ZIP", problems.len())
         } else {
-            ""
-        });
+            String::new()
+        };
+        self.scan_status.set_text(&message);
         self.update_results_panel();
         Ok(())
     }
@@ -408,6 +441,7 @@ impl App {
     fn scope_changed(&self) {
         let id = self.selected_source();
         self.remove.set_sensitive(id.is_some());
+        self.rules.set_sensitive(id.is_some());
         for row in self.source_rows.borrow().iter() {
             row.automatic.set_visible(Some(row.id) == id);
         }
@@ -422,6 +456,9 @@ impl App {
         });
         self.space.set_source(path);
         self.schedule_search(true);
+        if let Err(e) = self.source_status() {
+            self.scan_status.set_text(&e.to_string());
+        }
     }
 
     fn browse_archive(&self, path: &Path) {
@@ -458,6 +495,26 @@ impl App {
             self.queue.borrow_mut().push_back(id);
         }
         self.source_model(Some(id))?;
+        Ok(())
+    }
+
+    fn add_volumes(self: &Rc<Self>, disks: Vec<Disk>, analyse: bool) -> Result<()> {
+        let ids = archive_search::catalog::add_volumes(&self.db, &disks)?;
+        for id in &ids {
+            if !self.queue.borrow().contains(id) && !self.scans.borrow().contains_key(id) {
+                self.queue.borrow_mut().push_back(*id);
+            }
+        }
+        self.source_model(ids.first().copied())?;
+        if analyse {
+            self.pages.set_visible_child_name("space");
+            self.space.start_batch(
+                disks
+                    .into_iter()
+                    .map(|d| (d.path.clone(), Some(d)))
+                    .collect(),
+            );
+        }
         Ok(())
     }
 
@@ -691,7 +748,7 @@ impl App {
         let (title, detail) = if !has_sources {
             (
                 "Добавьте папку или диск",
-                "Archive Scout найдёт файлы внутри ZIP-архивов в добавленных источниках.",
+                "На этой вкладке можно искать файлы внутри ZIP без распаковки. Вкладка «Место на диске» покажет размеры папок и изменения между проверками.",
             )
         } else if let Some(error) = error.as_deref() {
             ("Не удалось выполнить поиск", error)
@@ -947,7 +1004,7 @@ fn add_folder(app: &Rc<App>) {
         if let Err(error) = result {
             app.failure(
                 "Не удалось добавить папку",
-                format!("{error:#}. Путь можно указать через кнопку рядом с «Добавить…»."),
+                format!("{error:#}. Нажмите «Добавить диск или папку», затем «Указать путь»."),
             );
         }
     });
@@ -992,7 +1049,7 @@ async fn picker_path(path: &Path) -> Result<PathBuf> {
 fn source_dialog(app: &Rc<App>) {
     let dialog = gtk::Window::builder()
         .destroy_with_parent(true)
-        .title("Добавить источник")
+        .title("Указать путь")
         .transient_for(app.parent())
         .modal(true)
         .default_width(560)
@@ -1020,29 +1077,6 @@ fn source_dialog(app: &Rc<App>) {
     path_row.append(&entry);
     content.append(&path_row);
 
-    if let Ok(disks) = archive_search::disk::disks() {
-        if !disks.is_empty() {
-            let names = gtk::StringList::new(&["Смонтированные диски…"]);
-            for disk in &disks {
-                names.append(&format!("{} · {}", disk.path.display(), disk.device));
-            }
-            let mounts = gtk::DropDown::new(Some(names), gtk::Expression::NONE);
-            mounts.update_property(&[gtk::accessible::Property::Label("Смонтированные диски")]);
-            mounts.connect_selected_notify({
-                let entry = entry.clone();
-                move |mounts| {
-                    if let Some(disk) = mounts
-                        .selected()
-                        .checked_sub(1)
-                        .and_then(|i| disks.get(i as usize))
-                    {
-                        entry.set_text(&disk.path.to_string_lossy());
-                    }
-                }
-            });
-            content.append(&mounts);
-        }
-    }
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     actions.set_halign(gtk::Align::End);
     actions.append(&cancel);
@@ -1264,11 +1298,30 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
 
     let outer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    sidebar.set_size_request(230, -1);
+    sidebar.set_size_request(254, -1);
     sidebar.set_hexpand(false);
     sidebar.add_css_class("source-pane");
-    let side_title = label("ИСТОЧНИКИ", Some("heading"));
+    let side_title = label("ДИСКИ И ПАПКИ", Some("heading"));
     sidebar.append(&side_title);
+    let discovered = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+    let device_status = button("Поиск накопителей…", Some("flat"));
+    device_status.set_hexpand(true);
+    device_status.set_tooltip_text(Some("Посмотреть доступные разделы и подтома"));
+    let refresh_devices = gtk::Button::from_icon_name("view-refresh-symbolic");
+    refresh_devices.set_tooltip_text(Some("Заново найти подключённые диски"));
+    refresh_devices.add_css_class("flat");
+    discovered.append(&device_status);
+    discovered.append(&refresh_devices);
+    sidebar.append(&discovered);
+    let device_list = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let devices_scroll = gtk::ScrolledWindow::builder()
+        .child(&device_list)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .max_content_height(146)
+        .propagate_natural_height(true)
+        .build();
+    sidebar.append(&devices_scroll);
+    sidebar.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     let source_list = gtk::ListBox::new();
     source_list.add_css_class("navigation-sidebar");
     let empty = label("Добавьте диск или папку", Some("dim-label"));
@@ -1282,21 +1335,20 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
         .build();
     sidebar.append(&source_scroll);
     let source_actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    let add = button("Добавить…", None);
-    add.set_hexpand(true);
+    let add = button("Добавить диск или папку", None);
+    sidebar.append(&add);
+    let rules = button("Исключения", Some("flat"));
+    rules.set_hexpand(true);
+    rules.set_tooltip_text(Some(
+        "Выберите папку слева, чтобы исключить пути из обеих проверок",
+    ));
+    source_actions.append(&rules);
     let remove = gtk::Button::from_icon_name("list-remove-symbolic");
     remove.set_tooltip_text(Some("Убрать выбранный источник"));
     remove.update_property(&[gtk::accessible::Property::Label(
         "Убрать выбранный источник",
     )]);
     remove.set_sensitive(false);
-    source_actions.append(&add);
-    let by_path = gtk::Button::with_label("/…");
-    by_path.set_tooltip_text(Some("Ввести путь или выбрать смонтированный диск"));
-    by_path.update_property(&[gtk::accessible::Property::Label(
-        "Ввести путь или выбрать диск",
-    )]);
-    source_actions.append(&by_path);
     source_actions.append(&remove);
     sidebar.append(&source_actions);
 
@@ -1307,7 +1359,15 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
     let title = label("Найти файл", Some("page-title"));
     title.set_hexpand(true);
     heading.append(&title);
-    let scan_button = button("Обновить индекс ZIP", None);
+    let scan_button = button("Проверить архивы", None);
+    let report = button("Отчёт ZIP", None);
+    report.set_tooltip_text(Some(
+        "Проверенные файлы, пропуски и ошибки для выбранных источников",
+    ));
+    scan_button.set_tooltip_text(Some(
+        "Обновить индекс ZIP во всех добавленных папках без распаковки",
+    ));
+    heading.append(&report);
     heading.append(&scan_button);
     main.append(&heading);
     let search = gtk::SearchEntry::builder()
@@ -1351,7 +1411,7 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
     empty_detail.set_wrap(true);
     empty_detail.set_max_width_chars(50);
     empty.append(&empty_detail);
-    let empty_add = button("Добавить источник…", Some("suggested-action"));
+    let empty_add = button("Добавить диск или папку", Some("suggested-action"));
     empty_add.set_halign(gtk::Align::Center);
     empty_add.set_margin_top(6);
     empty.append(&empty_add);
@@ -1389,7 +1449,8 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
     main.append(&actions);
     outer.append(&sidebar);
     outer.append(&gtk::Separator::new(gtk::Orientation::Vertical));
-    let space = space_view::SpaceView::new(&window, &sidebar, snapshots, disk_store);
+    let space =
+        space_view::SpaceView::new(&window, &sidebar, snapshots, database.clone(), disk_store);
     pages.add_titled(&main, Some("archives"), "Поиск в ZIP");
     pages.add_titled(&space.body, Some("space"), "Место на диске");
     outer.append(&pages);
@@ -1410,6 +1471,12 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
         scratch,
         open_cache,
         source_list,
+        report,
+        rules,
+        device_status,
+        device_list,
+        refresh_devices,
+        drives: Default::default(),
         source_rows: Default::default(),
         scan_button,
         scan_status,
@@ -1506,22 +1573,41 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
     });
     app.window.add_controller(keys);
     app.update_actions();
-    by_path.connect_clicked({
-        let app = Rc::downgrade(&app);
+    panels::discover(&app);
+    app.refresh_devices.connect_clicked(glib::clone!(
+        #[weak]
+        app,
+        move |_| panels::discover(&app)
+    ));
+    app.rules.connect_clicked(glib::clone!(
+        #[weak]
+        app,
         move |_| {
-            if let Some(app) = app.upgrade() {
-                source_dialog(&app);
+            if let Err(e) = panels::edit_rules(&app) {
+                app.failure("Не удалось открыть исключения", e);
             }
         }
-    });
-    add.connect_clicked({
-        let app = Rc::downgrade(&app);
+    ));
+    app.report.connect_clicked(glib::clone!(
+        #[weak]
+        app,
         move |_| {
-            if let Some(app) = app.upgrade() {
-                add_folder(&app);
+            if let Err(e) = panels::archive_report(&app) {
+                app.failure("Не удалось открыть отчёт", e);
             }
         }
-    });
+    ));
+    for control in [&add, &app.device_status] {
+        control.connect_clicked(glib::clone!(
+            #[weak]
+            app,
+            move |_| {
+                if app.source_list.is_sensitive() {
+                    panels::choose_disks(&app, None);
+                }
+            }
+        ));
+    }
     app.empty_add.connect_clicked(move |_| add.emit_clicked());
     app.source_list.connect_row_selected({
         let app = Rc::downgrade(&app);
@@ -1727,7 +1813,8 @@ mod tests {
         None
     }
 
-    fn preview(window: &gtk::ApplicationWindow, name: &str) -> Result<()> {
+    fn preview(window: &impl IsA<gtk::Window>, name: &str) -> Result<()> {
+        let window: &gtk::Window = window.as_ref();
         let Some(folder) = std::env::var_os("ARCHIVE_SCOUT_PREVIEWS") else {
             return Ok(());
         };
@@ -1779,6 +1866,39 @@ mod tests {
         assert!(!app.result_actions.get_visible());
 
         wait_until(|| widget(&app.window, |tabs: &gtk::StackSwitcher| tabs.is_mapped()).is_some());
+        wait_until(|| app.refresh_devices.is_sensitive());
+        let volume = |path: &str, inside: &str| Disk {
+            path: path.into(),
+            device: "/dev/nvme0n1p3".into(),
+            kind: "btrfs".into(),
+            inside: inside.into(),
+            mount_id: 1,
+            space: Some(archive_search::disk::Space {
+                total: 512_000_000_000,
+                available: 156_000_000_000,
+            }),
+        };
+        app.drives.replace(vec![Drive {
+            name: "Системный SSD · nvme0n1".into(),
+            volumes: vec![volume("/", "/root"), volume("/home", "/home")],
+            inactive: vec!["/dev/nvme0n1p2".into()],
+        }]);
+        panels::render_devices(&app);
+        let choices = panels::choose_disks(&app, None);
+        let all = widget(&choices, |b: &gtk::CheckButton| {
+            b.label().as_deref() == Some("Системный SSD · nvme0n1")
+        })
+        .unwrap();
+        all.set_active(true);
+        let home = widget(&choices, |b: &gtk::CheckButton| {
+            b.label().is_some_and(|s| s.contains("/home"))
+        })
+        .unwrap();
+        assert!(home.is_active());
+        preview(&choices, "drives.png")?;
+        home.set_active(false);
+        assert!(all.is_inconsistent());
+        choices.close();
         let fixture = tempfile::tempdir()?;
         let folder = fixture.path().join("Проекты");
         fs::create_dir(&folder)?;
@@ -1845,7 +1965,7 @@ mod tests {
         fs::write(folder.join("Макеты/Проект.bin"), vec![0; 48 * 1024])?;
         app.pages.set_visible_child_name("space");
         let scan_button = widget(&app.space.body, |b: &gtk::Button| {
-            b.label().as_deref() == Some("Сделать снимок")
+            b.label().as_deref() == Some("Проанализировать диск")
         })
         .unwrap();
         scan_button.emit_clicked();
@@ -1917,7 +2037,7 @@ mod tests {
         let dialog = gtk::Window::list_toplevels()
             .into_iter()
             .filter_map(|window| window.downcast::<gtk::Window>().ok())
-            .find(|window| window.title().as_deref() == Some("Добавить источник"))
+            .find(|window| window.title().as_deref() == Some("Указать путь"))
             .context("Missing manual source dialog")?;
         widget(&dialog, |b: &gtk::Button| {
             b.label().as_deref() == Some("Отмена")
@@ -1925,6 +2045,55 @@ mod tests {
         .unwrap()
         .emit_clicked();
         assert!(!dialog.is_visible());
+        let demo_id = archive_search::add_source(&app.db, "/")?;
+        archive_search::set_automatic(&app.db, demo_id, false)?;
+        let mut stats = archive_search::report::Stats {
+            files: 184532,
+            directories: 12481,
+            archives: 347,
+            elapsed: Duration::from_millis(38200),
+
+            ..Default::default()
+        };
+        for path in ["/root", "/var/lib/private"] {
+            stats.problem(
+                Path::new(path),
+                &std::io::Error::from_raw_os_error(libc::EACCES).into(),
+            );
+        }
+        stats.problem(
+            Path::new("/opt/sample.zip"),
+            &anyhow::anyhow!("Некорректный архив"),
+        );
+        stats.mount(Path::new("/home"));
+        stats.exclude(Path::new("/var/cache"));
+        stats.save(&app.db, demo_id)?;
+        app.db.execute(
+            "INSERT INTO last_scan(source,root,updated) VALUES(?,'/',unixepoch())",
+            [demo_id],
+        )?;
+        archive_search::status(&app.db, demo_id, PARTIAL, &stats.summary())?;
+        app.source_model(Some(demo_id))?;
+        app.rules.emit_clicked();
+        let editor = gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|window| window.downcast::<gtk::Window>().ok())
+            .find(|window| window.title().as_deref() == Some("Исключения из сканирования"))
+            .context("Missing rules editor")?;
+        let buffer = widget(&editor, |_: &gtk::TextView| true).unwrap().buffer();
+        buffer.set_text("/var/cache");
+        widget(&editor, |b: &gtk::Button| {
+            b.label().as_deref() == Some("Сохранить")
+        })
+        .unwrap()
+        .emit_clicked();
+        assert_eq!(
+            archive_search::report::exclusions(&app.db, demo_id)?,
+            "/var/cache"
+        );
+        let demo = panels::archive_report(&app)?;
+        preview(&demo, "report.png")?;
+        demo.close();
         app.window.close();
         Ok(())
     }
