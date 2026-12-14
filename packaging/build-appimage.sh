@@ -15,7 +15,8 @@ fetch() {
     echo "$digest  $name" | sha256sum --check
     chmod +x "$name"
 }
-fetch linuxdeploy/linuxdeploy 699514588 linuxdeploy df908b19f1ed1cdafa79508d415aa12d6c56ce4d56d4149aa8c09286718706e5
+# Pin the tagged release 1-alpha-20251107-1. Continuous builds replace their assets.
+fetch linuxdeploy/linuxdeploy 313839329 linuxdeploy c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d
 fetch AppImage/appimagetool 715388534 appimagetool e8c1169c4af66c3184d7ee110713d4be04befe671fa358e2c1591ee840553b03
 fetch AppImage/type2-runtime 657374641 runtime 617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46
 id=io.github.skyarse.ArchiveSearch
