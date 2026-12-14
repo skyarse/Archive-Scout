@@ -1778,6 +1778,7 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    #[track_caller]
     fn wait_until(predicate: impl Fn() -> bool) {
         let context = glib::MainContext::default();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1813,6 +1814,7 @@ mod tests {
         None
     }
 
+    #[track_caller]
     fn preview(window: &impl IsA<gtk::Window>, name: &str) -> Result<()> {
         let window: &gtk::Window = window.as_ref();
         let Some(folder) = std::env::var_os("ARCHIVE_SCOUT_PREVIEWS") else {
@@ -1820,23 +1822,30 @@ mod tests {
         };
         let folder = PathBuf::from(folder);
         fs::create_dir_all(&folder)?;
-        let frames = Rc::new(Cell::new(0));
+        // A static dialog may not get another frame after its first paint.
+        let painted = Rc::new(Cell::new(false));
         window.add_tick_callback({
-            let frames = Rc::clone(&frames);
+            let painted = painted.clone();
             move |_, _| {
-                frames.set(frames.get() + 1);
-                if frames.get() >= 3 {
-                    ControlFlow::Break
-                } else {
-                    ControlFlow::Continue
-                }
+                painted.set(true);
+                ControlFlow::Break
             }
         });
-        wait_until(|| frames.get() >= 3);
         let paintable = gtk::WidgetPaintable::new(Some(window));
-        let snapshot = gtk::Snapshot::new();
-        paintable.snapshot(&snapshot, window.width() as f64, window.height() as f64);
-        let node = snapshot.to_node().context("Окно ещё не отрисовано")?;
+        let rendered = std::cell::OnceCell::new();
+        window.queue_draw();
+        wait_until(|| {
+            if !painted.get() || !window.is_mapped() || window.width() <= 0 || window.height() <= 0
+            {
+                return false;
+            }
+            let snapshot = gtk::Snapshot::new();
+            paintable.snapshot(&snapshot, window.width() as f64, window.height() as f64);
+            snapshot
+                .to_node()
+                .is_some_and(|node| rendered.set(node).is_ok())
+        });
+        let node = rendered.into_inner().context("Окно ещё не отрисовано")?;
         window
             .renderer()
             .context("Нет GTK renderer")?
@@ -1884,21 +1893,6 @@ mod tests {
             inactive: vec!["/dev/nvme0n1p2".into()],
         }]);
         panels::render_devices(&app);
-        let choices = panels::choose_disks(&app, None);
-        let all = widget(&choices, |b: &gtk::CheckButton| {
-            b.label().as_deref() == Some("Системный SSD · nvme0n1")
-        })
-        .unwrap();
-        all.set_active(true);
-        let home = widget(&choices, |b: &gtk::CheckButton| {
-            b.label().is_some_and(|s| s.contains("/home"))
-        })
-        .unwrap();
-        assert!(home.is_active());
-        preview(&choices, "drives.png")?;
-        home.set_active(false);
-        assert!(all.is_inconsistent());
-        choices.close();
         let fixture = tempfile::tempdir()?;
         let folder = fixture.path().join("Проекты");
         fs::create_dir(&folder)?;
@@ -2045,6 +2039,21 @@ mod tests {
         .unwrap()
         .emit_clicked();
         assert!(!dialog.is_visible());
+        let choices = panels::choose_disks(&app, None);
+        let all = widget(&choices, |b: &gtk::CheckButton| {
+            b.label().as_deref() == Some("Системный SSD · nvme0n1")
+        })
+        .unwrap();
+        all.set_active(true);
+        let home = widget(&choices, |b: &gtk::CheckButton| {
+            b.label().is_some_and(|s| s.contains("/home"))
+        })
+        .unwrap();
+        assert!(home.is_active());
+        preview(&choices, "drives.png")?;
+        home.set_active(false);
+        assert!(all.is_inconsistent());
+        choices.close();
         let demo_id = archive_search::add_source(&app.db, "/")?;
         archive_search::set_automatic(&app.db, demo_id, false)?;
         let mut stats = archive_search::report::Stats {
@@ -2052,7 +2061,6 @@ mod tests {
             directories: 12481,
             archives: 347,
             elapsed: Duration::from_millis(38200),
-
             ..Default::default()
         };
         for path in ["/root", "/var/lib/private"] {

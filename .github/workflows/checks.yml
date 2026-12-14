@@ -39,7 +39,7 @@ jobs:
           export ARCHIVE_SCOUT_PREVIEWS="$RUNNER_TEMP/archive-scout-previews"
           export WAYLAND_DISPLAY=archive-scout-test
           export GDK_BACKEND=wayland GSK_RENDERER=cairo GTK_A11Y=none
-          weston --backend=headless-backend.so --shell=kiosk-shell.so --no-config \
+          weston --backend=headless-backend.so --shell=desktop-shell.so --width=1440 --height=960 --no-config \
             --socket="$WAYLAND_DISPLAY" --idle-time=0 --use-pixman > "$XDG_RUNTIME_DIR/weston.log" 2>&1 &
           compositor=$!
           trap 'kill "$compositor" 2>/dev/null || true' EXIT
