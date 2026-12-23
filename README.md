@@ -6,7 +6,18 @@ Archive Scout ищет файлы внутри ZIP на нескольких д�
 
 ## Установка
 
-Скачайте пакет `Archive-Scout-*-x86_64.flatpak` со страницы [Releases](https://github.com/skyarse/Archive-Scout/releases), откройте его в Discover и нажмите «Установить». Для обновления откройте в Discover пакет новой версии.
+### Стабильная версия с обновлениями
+
+Откройте [Skyarse.flatpakrepo](https://skyarse.github.io/flatpak-repo/Skyarse.flatpakrepo) в Discover, подтвердите добавление источника Skyarse Apps и установите [Archive Scout](https://skyarse.github.io/flatpak-repo/Archive-Scout.flatpakref). Обновления доступны в Discover и через `flatpak update`. Каталог содержит только стабильные релизы.
+
+Отдельный пакет `.flatpak` доступен на странице [Releases](https://github.com/skyarse/Archive-Scout/releases). Если вы установили его для текущего пользователя, переключить источник стабильной версии с сохранением данных можно командами
+
+```sh
+flatpak remote-add --user --if-not-exists skyarse https://skyarse.github.io/flatpak-repo/Skyarse.flatpakrepo
+flatpak install --user --reinstall skyarse io.github.skyarse.ArchiveSearch//stable
+```
+
+### Тестовая версия
 
 Объединённый Flatpak доступен в [сборках ветки dev](https://github.com/skyarse/Archive-Scout/actions/workflows/release.yml?query=branch%3Adev). Откройте успешную сборку и скачайте артефакт **archive-scout-dev**, затем распакуйте ZIP и откройте файл .flatpak в Discover. Для скачивания артефакта нужен вход в GitHub.
 
