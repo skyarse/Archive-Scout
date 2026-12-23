@@ -2,7 +2,18 @@
 set -euo pipefail
 image=$(realpath "$1")
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+cleanup() {
+    # The document portal may keep its FUSE mount alive briefly after D-Bus exits.
+    for _ in {1..100}; do
+        if ! mountpoint -q "$work/runtime/doc"; then
+            if rm -rf --one-file-system -- "$work"; then return 0; fi
+        fi
+        sleep 0.1
+    done
+    echo "Could not safely remove the KDE portal test directory" >&2
+    return 1
+}
+trap cleanup EXIT
 export XDG_RUNTIME_DIR="$work/runtime" XDG_DATA_HOME="$work/data" XDG_CONFIG_HOME="$work/config"
 mkdir -m 700 "$XDG_RUNTIME_DIR"
 mkdir -p "$XDG_CONFIG_HOME/xdg-desktop-portal" "$work/selected"
