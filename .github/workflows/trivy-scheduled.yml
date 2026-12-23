@@ -1,0 +1,28 @@
+name: Trivy Scheduled Audit
+
+on:
+  schedule:
+    - cron: '0 9 * * 5'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to audit (defaults to latest published release)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  issues: write
+  security-events: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    uses: skyarse/ci-workflows/.github/workflows/trivy-scheduled.yml@8556163f9c60ba7bc1d95d52669c7b866724cf89
+    with:
+      tag: ${{ inputs.tag || '' }}
+      scan-appimage: false
+      scan-flatpak: true
