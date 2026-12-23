@@ -1,11 +1,11 @@
 [package]
 name = "archive-search"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Search for files inside ZIP archives on Linux"
 license = "GPL-3.0-only"
 repository = "https://github.com/skyarse/Archive-Scout"
-rust-version = "1.85"
+rust-version = "1.89"
 
 [dependencies]
 anyhow = "1"
@@ -14,7 +14,7 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 tempfile = "3"
 unicode-normalization = "0.1"
 unicode-casefold = "0.2"
-zip = { version = "7.3", default-features = false, features = ["deflate", "bzip2", "lzma", "zstd", "deflate64"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate", "bzip2", "lzma", "zstd", "deflate64"] }
 
 [profile.dev]
 debug = 0

@@ -1,6 +1,7 @@
 name: Checks
 
 on:
+  workflow_dispatch:
   push:
     branches: [dev]
   pull_request:
@@ -18,7 +19,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install GTK 4 development libraries
         run: |
           sudo apt-get update
@@ -31,3 +34,11 @@ jobs:
         run: cargo fmt --all --check
       - name: Run tests
         run: cargo test --locked
+
+  security:
+    permissions:
+      contents: read
+      security-events: write
+    uses: skyarse/ci-workflows/.github/workflows/trivy.yml@8556163f9c60ba7bc1d95d52669c7b866724cf89
+    with:
+      upload-sarif: ${{ github.event_name != 'pull_request' }}

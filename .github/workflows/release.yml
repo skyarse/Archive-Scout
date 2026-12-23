@@ -20,7 +20,7 @@ jobs:
     outputs:
       version: ${{ steps.package.outputs.version }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install GTK 4 development libraries
@@ -45,12 +45,15 @@ jobs:
             test -s "docs/release-notes/$version.md"
           fi
           bundle="Archive-Scout-$version-x86_64.flatpak"
+          if [[ "$channel" == dev ]]; then
+            bundle="Archive-Scout-$version-dev-x86_64.flatpak"
+          fi
           mkdir -p dist
           docker run --rm \
             --mount "type=bind,source=$PWD,target=/project,readonly" \
             --mount "type=bind,source=$PWD/dist,target=/dist" \
             --env "ARCHIVE_SEARCH_CHANNEL=$channel" --env "BUNDLE=$bundle" fedora:44 bash -euc '
-              dnf -y install flatpak
+              dnf -y install flatpak flatpak-libs appstream-compose desktop-file-utils python3-gobject-base
               flatpak --user remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
               flatpak --user install -y --no-related --no-deps flathub org.gnome.Platform//50
               ARCHIVE_SEARCH_BIN=/project/target/release/archive-search FLATPAK_ICON_SANDBOX=0 \
@@ -61,26 +64,39 @@ jobs:
               installed=$(flatpak --user info --show-location "$app")
               cmp "$installed/files/bin/archive-search" /project/target/release/archive-search
               test -s "$installed/files/share/licenses/$app/LICENSE"
+              desktop="$installed/export/share/applications/$app.desktop"
+              desktop-file-validate "$desktop"
+              python3 /project/tests/flatpak_bundle.py "/dist/$BUNDLE" "$desktop"
             '
           (cd dist && sha256sum "$bundle" > SHA256SUMS)
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
-      - name: Save release bundle
-        if: github.ref == 'refs/heads/main'
+      - name: Save checked bundle
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: archive-scout-release
+          name: archive-scout-${{ github.ref_name == 'main' && 'release' || 'dev' }}
           path: dist/*
           if-no-files-found: error
 
+  security:
+    needs: build
+    permissions:
+      contents: read
+      security-events: write
+    uses: skyarse/ci-workflows/.github/workflows/trivy.yml@8556163f9c60ba7bc1d95d52669c7b866724cf89
+    with:
+      upload-sarif: ${{ github.event_name != 'pull_request' }}
+      flatpak-artifact: archive-scout-${{ github.ref_name == 'main' && 'release' || 'dev' }}
+      sarif-category: archive-scout-packages
+
   publish:
     if: github.ref == 'refs/heads/main'
-    needs: build
+    needs: [build, security]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
