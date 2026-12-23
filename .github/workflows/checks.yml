@@ -1,6 +1,7 @@
 name: Checks
 
 on:
+  workflow_dispatch:
   push:
     branches: [dev]
   pull_request:
@@ -18,7 +19,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install GTK 4 development libraries
         run: |
           sudo apt-get update
@@ -33,7 +36,8 @@ jobs:
         run: cargo test --locked
       - name: Test the window under Wayland
         run: |
-          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          XDG_RUNTIME_DIR="$(mktemp -d)"
+          export XDG_RUNTIME_DIR
           export XDG_DATA_HOME="$XDG_RUNTIME_DIR/data"
           export XDG_CACHE_HOME="$XDG_RUNTIME_DIR/cache"
           export ARCHIVE_SCOUT_PREVIEWS="$RUNNER_TEMP/archive-scout-previews"
@@ -43,7 +47,7 @@ jobs:
             --socket="$WAYLAND_DISPLAY" --idle-time=0 --use-pixman > "$XDG_RUNTIME_DIR/weston.log" 2>&1 &
           compositor=$!
           trap 'kill "$compositor" 2>/dev/null || true' EXIT
-          for attempt in {1..50}; do
+          for _ in {1..50}; do
             if [[ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]]; then break; fi
             sleep 0.1
           done
@@ -58,3 +62,11 @@ jobs:
           name: archive-scout-previews
           path: ${{ runner.temp }}/archive-scout-previews/*.png
           if-no-files-found: error
+
+  security:
+    permissions:
+      contents: read
+      security-events: write
+    uses: skyarse/ci-workflows/.github/workflows/trivy.yml@8556163f9c60ba7bc1d95d52669c7b866724cf89
+    with:
+      upload-sarif: ${{ github.event_name != 'pull_request' }}

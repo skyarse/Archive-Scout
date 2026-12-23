@@ -1,0 +1,32 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: main
+    schedule:
+      interval: weekly
+      day: friday
+      time: "09:00"
+      timezone: UTC
+    groups:
+      actions:
+        update-types:
+          - minor
+          - patch
+        patterns:
+          - "*"
+  - package-ecosystem: cargo
+    directory: /
+    target-branch: main
+    schedule:
+      interval: weekly
+      day: friday
+      time: "09:00"
+      timezone: UTC
+    groups:
+      cargo:
+        update-types:
+          - minor
+          - patch
+        patterns:
+          - "*"

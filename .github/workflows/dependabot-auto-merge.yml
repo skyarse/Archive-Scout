@@ -1,0 +1,18 @@
+name: Dependabot Auto-Merge
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+  statuses: read
+
+jobs:
+  auto-merge:
+    uses: skyarse/ci-workflows/.github/workflows/dependabot-auto-merge.yml@8556163f9c60ba7bc1d95d52669c7b866724cf89
+    with:
+      required-checks: 'tests,security / scan'

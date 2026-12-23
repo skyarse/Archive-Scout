@@ -417,6 +417,7 @@ fn read_entries(
     })?;
     let mut entries = Vec::with_capacity(archive.len());
     for (ordinal, name) in archive.file_names().enumerate() {
+        let name = name?;
         heartbeat.pulse()?;
         if !name.ends_with(['/', '\\']) {
             let name = name.replace('\\', "/");
@@ -709,7 +710,7 @@ pub fn extract(
         Err(error) => return Err(error.into()),
     };
     ensure!(
-        entry.name().replace('\\', "/") == member && !entry.is_dir() && !entry.is_symlink(),
+        entry.name()?.replace('\\', "/") == member && !entry.is_dir() && !entry.is_symlink(),
         "Выбранный элемент не является обычным файлом"
     );
     let size = entry.size();
