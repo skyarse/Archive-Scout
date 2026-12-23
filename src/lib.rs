@@ -347,6 +347,7 @@ fn read_entries(path: &Path) -> Result<(String, Vec<(usize, String, String)>)> {
     let archive = ZipArchive::new(&file)?;
     let mut entries = Vec::with_capacity(archive.len());
     for (ordinal, name) in archive.file_names().enumerate() {
+        let name = name?;
         if !name.ends_with(['/', '\\']) {
             let name = name.replace('\\', "/");
             entries.push((ordinal, name.clone(), fold(&name)));
@@ -596,7 +597,7 @@ pub fn extract(
         Err(error) => return Err(error.into()),
     };
     ensure!(
-        entry.name().replace('\\', "/") == member && !entry.is_dir() && !entry.is_symlink(),
+        entry.name()?.replace('\\', "/") == member && !entry.is_dir() && !entry.is_symlink(),
         "Выбранный элемент не является обычным файлом"
     );
     let size = entry.size();
