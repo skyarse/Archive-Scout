@@ -71,6 +71,8 @@ jobs:
           (cd dist && sha256sum "$bundle" > SHA256SUMS)
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
       - name: Build AppImage for Gear Lever
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           sudo apt-get install -y --no-install-recommends librsvg2-bin zsync desktop-file-utils xvfb xauth x11-utils
           version=${{ steps.package.outputs.version }}
