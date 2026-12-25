@@ -571,9 +571,8 @@ fn flush_files(
              RETURNING id",
         )?;
         for (path, rel_path, folded) in pending.drain(..) {
-            let id: i64 = insert.query_row(params![source, path, rel_path, folded], |row| {
-                row.get(0)
-            })?;
+            let id: i64 =
+                insert.query_row(params![source, path, rel_path, folded], |row| row.get(0))?;
             seen.insert(id);
         }
     } else {
@@ -594,7 +593,8 @@ fn lookup_file(
     source: i64,
     path: &str,
 ) -> rusqlite::Result<Option<(i64, String)>> {
-    let mut query = db.prepare_cached("SELECT id, rel_path FROM files WHERE source=? AND path=?")?;
+    let mut query =
+        db.prepare_cached("SELECT id, rel_path FROM files WHERE source=? AND path=?")?;
     query
         .query_row(params![source, path], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()

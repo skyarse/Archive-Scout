@@ -621,15 +621,16 @@ impl Walk<'_> {
                 if self.excluded == Some(identity) {
                     return Ok(());
                 }
-                let opened = open_at(dir, name, libc::O_PATH | directory_flags()).and_then(|file| {
-                    let opened_info = stat(&file, OsStr::new(""))?;
-                    if opened_info.stx_mnt_id != self.mount_id
-                        || opened_info.stx_ino != info.stx_ino
-                    {
-                        return Err(io::Error::other("Папка изменилась во время обхода."));
-                    }
-                    Ok(file)
-                });
+                let opened =
+                    open_at(dir, name, libc::O_PATH | directory_flags()).and_then(|file| {
+                        let opened_info = stat(&file, OsStr::new(""))?;
+                        if opened_info.stx_mnt_id != self.mount_id
+                            || opened_info.stx_ino != info.stx_ino
+                        {
+                            return Err(io::Error::other("Папка изменилась во время обхода."));
+                        }
+                        Ok(file)
+                    });
                 match opened {
                     Ok(file) => {
                         *bytes = bytes.saturating_add(self.directory(&file, &info)?);

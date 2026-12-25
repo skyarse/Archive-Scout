@@ -135,7 +135,7 @@ fn stream_zip_entries(
                 normalized.push_str(&name.replace('\\', "/"));
                 normalized.as_str()
             } else {
-                name
+                &name
             };
             let folded = fold(clean);
             on_entry(ordinal, clean, &folded)?;
