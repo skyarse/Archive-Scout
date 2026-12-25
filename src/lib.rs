@@ -17,7 +17,7 @@ pub mod report;
 pub mod snapshots;
 
 use query::fold;
-pub use query::{SearchScope, search_scoped};
+pub use query::{SearchKind, SearchScope, search_scoped};
 
 pub const APP_ID: &str = "io.github.skyarse.ArchiveSearch";
 pub const HOST_ROOT: &str = "/run/host/root";
@@ -59,8 +59,16 @@ pub struct Source {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HitKind {
+    #[default]
+    ArchiveMember,
+    File,
+}
+
 #[derive(Debug, Clone)]
 pub struct Hit {
+    pub kind: HitKind,
     pub source_path: String,
     pub archive: String,
     pub member: String,
@@ -68,6 +76,21 @@ pub struct Hit {
     pub stamp: String,
     pub state: i64,
     pub detail: String,
+}
+
+impl Hit {
+    pub fn is_file(&self) -> bool {
+        self.kind == HitKind::File
+    }
+}
+
+pub fn open_target(path: &Path) -> Result<PathBuf> {
+    let (_, physical) = resolve(path, filesystem_root().as_deref())?;
+    ensure!(
+        fs::metadata(&physical).is_ok_and(|meta| meta.is_file()),
+        "Файл не найден на диске. Обновите индекс"
+    );
+    Ok(physical)
 }
 
 pub fn text_path(path: &Path) -> Result<&str> {
@@ -253,9 +276,32 @@ pub fn initialize(path: &Path) -> Result<Connection> {
          END;
          CREATE TRIGGER IF NOT EXISTS entry_delete AFTER DELETE ON entries BEGIN
             INSERT INTO entry_search(entry_search,rowid,folded) VALUES('delete',old.id,old.folded);
+         END;
+         CREATE TABLE IF NOT EXISTS files (
+            id INTEGER PRIMARY KEY,
+            source INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+            path TEXT NOT NULL,
+            rel_path TEXT NOT NULL,
+            folded TEXT NOT NULL,
+            UNIQUE(source, path)
+         );
+         CREATE INDEX IF NOT EXISTS files_path ON files(path);
+         CREATE VIRTUAL TABLE IF NOT EXISTS file_search USING fts5(
+            folded, content='files', content_rowid='id', tokenize='trigram case_sensitive 1'
+         );
+         CREATE TRIGGER IF NOT EXISTS file_insert AFTER INSERT ON files BEGIN
+            INSERT INTO file_search(rowid,folded) VALUES(new.id,new.folded);
+         END;
+         CREATE TRIGGER IF NOT EXISTS file_delete AFTER DELETE ON files BEGIN
+            INSERT INTO file_search(file_search,rowid,folded) VALUES('delete',old.id,old.folded);
+         END;
+         CREATE TRIGGER IF NOT EXISTS file_update AFTER UPDATE OF folded ON files BEGIN
+            INSERT INTO file_search(file_search,rowid,folded) VALUES('delete',old.id,old.folded);
+            INSERT INTO file_search(rowid,folded) VALUES(new.id,new.folded);
          END;"
     )?;
-    if db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? == 0 {
+    let version = db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
+    if version == 0 {
         db.execute_batch("BEGIN IMMEDIATE;
             CREATE TRIGGER IF NOT EXISTS entry_update AFTER UPDATE OF folded ON entries BEGIN
                 INSERT INTO entry_search(entry_search,rowid,folded) VALUES('delete',old.id,old.folded);
@@ -264,6 +310,9 @@ pub fn initialize(path: &Path) -> Result<Connection> {
             UPDATE entries SET folded=replace(folded,'ё','е') WHERE instr(folded,'ё')>0;
             PRAGMA user_version=1;
             COMMIT;")?;
+    }
+    if version < 2 {
+        db.pragma_update(None, "user_version", 2)?;
     }
     Ok(db)
 }
@@ -497,6 +546,28 @@ pub fn scan(
     result
 }
 
+fn flush_files(
+    db: &mut Connection,
+    source: i64,
+    pending: &mut Vec<(String, String, String)>,
+) -> Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let transaction = db.transaction()?;
+    {
+        let mut insert = transaction.prepare(
+            "INSERT INTO files(source, path, rel_path, folded) VALUES (?, ?, ?, ?)
+             ON CONFLICT(source, path) DO UPDATE SET rel_path=excluded.rel_path, folded=excluded.folded",
+        )?;
+        for (path, rel_path, folded) in pending.drain(..) {
+            insert.execute(params![source, path, rel_path, folded])?;
+        }
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
 fn scan_source(
     db: &mut Connection,
     source: i64,
@@ -551,6 +622,18 @@ fn scan_source(
     let mut stack = vec![(logical.clone(), physical.clone())];
     let mut gaps = HashSet::new();
     let mut seen = HashSet::new();
+    let mut stale_files: HashMap<String, (i64, String)> = {
+        let mut existing = db.prepare("SELECT path, id, rel_path FROM files WHERE source=?")?;
+        existing
+            .query_map([source], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    (row.get::<_, i64>(1)?, row.get::<_, String>(2)?),
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let mut pending_files: Vec<(String, String, String)> = Vec::new();
     let started = Instant::now();
     let mut stats = report::Stats::default();
     let rules = report::Rules::parse(Path::new(&path), &report::exclusions(db, source)?)?;
@@ -586,7 +669,8 @@ fn scan_source(
                 stats.mount(&name);
                 continue;
             }
-            if rules.matches(name.strip_prefix(&logical)?) {
+            let relative = name.strip_prefix(&logical)?;
+            if rules.matches(relative) {
                 stats.exclude(&name);
                 continue;
             }
@@ -602,6 +686,17 @@ fn scan_source(
                 stack.push((name, file));
             } else if kind.is_file() {
                 stats.files += 1;
+                if let (Some(text), Some(rel_text)) = (name.to_str(), relative.to_str()) {
+                    let unchanged = stale_files
+                        .remove(text)
+                        .is_some_and(|(_, old_rel)| old_rel == rel_text);
+                    if !unchanged {
+                        pending_files.push((text.to_owned(), rel_text.to_owned(), fold(text)));
+                        if pending_files.len() >= 4096 {
+                            flush_files(db, source, &mut pending_files)?;
+                        }
+                    }
+                }
                 if !file
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
@@ -632,6 +727,8 @@ fn scan_source(
         );
     }
 
+    flush_files(db, source, &mut pending_files)?;
+
     let transaction = db.transaction()?;
     {
         let known = {
@@ -652,6 +749,17 @@ fn scan_source(
                     .any(|parent| gaps.contains(parent))
             {
                 delete.execute([id])?;
+            }
+        }
+        let mut delete_file = transaction.prepare("DELETE FROM files WHERE id=?")?;
+        for (path, (id, _)) in stale_files {
+            progress.update(Some(&stats))?;
+            if scanned_root
+                && !Path::new(&path)
+                    .ancestors()
+                    .any(|parent| gaps.contains(parent))
+            {
+                delete_file.execute([id])?;
             }
         }
     }

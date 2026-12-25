@@ -142,7 +142,7 @@ pub fn archive_report(app: &Rc<App>) -> anyhow::Result<gtk::Window> {
     }
     Ok(show_report(
         app.parent(),
-        "Отчёт о проверке ZIP",
+        "Отчёт об индексации",
         &sections.join("\n────────────────────\n\n"),
         glib::clone!(
             #[weak]
@@ -382,7 +382,7 @@ pub fn choose_disks(app: &Rc<App>, selected: Option<usize>) -> gtk::Window {
     let (window, body) = panel(app.parent(), "Диски и папки");
     note(
         &body,
-        "Выберите диск целиком или отдельные разделы. Например, / и /home проверяются отдельно, даже если подтома Btrfs делят место. При добавлении запускается поиск ZIP. Анализ дополнительно сохраняет размеры файлов и папок.",
+        "Выберите диск целиком или отдельные разделы. Например, / и /home проверяются отдельно, даже если подтома Btrfs делят место. При добавлении запускается индексация файлов и ZIP. Анализ дополнительно сохраняет размеры файлов и папок.",
     );
     let list = gtk::Box::new(gtk::Orientation::Vertical, 10);
     let mut choices = Vec::new();

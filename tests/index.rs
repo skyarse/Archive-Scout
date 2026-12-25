@@ -226,6 +226,7 @@ fn ranks_names_and_combines_words_extensions_and_scopes() -> Result<()> {
     let scope = SearchScope {
         source: Some(sid),
         archive: None,
+        ..Default::default()
     };
     let hits = search_scoped(&db, "отчет *.pdf 2025", &scope, 0)?.0;
     assert_eq!(hits.len(), 3);
@@ -235,6 +236,7 @@ fn ranks_names_and_combines_words_extensions_and_scopes() -> Result<()> {
     let archive = SearchScope {
         source: Some(sid),
         archive: Some(first.to_str().unwrap().into()),
+        ..Default::default()
     };
     assert_eq!(search_scoped(&db, "", &archive, 0)?.0.len(), 5);
     assert_eq!(search_scoped(&db, "*.txt", &archive, 0)?.0.len(), 1);
@@ -328,6 +330,7 @@ fn alias_root_works_for_both_views_even_when_disconnected() -> Result<()> {
     let scope = SearchScope {
         source: Some(id),
         archive: Some(link.join("one.zip").to_str().unwrap().into()),
+        ..Default::default()
     };
     let (hits, _) = search_scoped(&db, "", &scope, 0)?;
     assert_eq!(hits.len(), 1);
@@ -388,5 +391,115 @@ fn stale_disk_selection_does_not_add_any_mounts() -> Result<()> {
     let first = catalog::add_volumes(&db, std::slice::from_ref(&root))?;
     assert_eq!(first, catalog::add_volumes(&db, &[root])?);
     assert_eq!(sources(&db)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn unified_search_indexes_regular_files_alongside_archives_and_respects_filters() -> Result<()> {
+    use archive_search::{HitKind, SearchKind, SearchScope, open_target, search_scoped};
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempdir()?;
+    let root = temp.path().join("workspace");
+    let nested = root.join("nested");
+    let blocked = root.join("blocked");
+    fs::create_dir_all(&nested)?;
+    fs::create_dir_all(&blocked)?;
+    fs::write(nested.join("Отчёт.pdf"), b"plain disk report")?;
+    fs::write(blocked.join("Секретный отчёт.pdf"), b"restricted")?;
+    write_zip(
+        &nested.join("bundle.zip"),
+        &[("Архив/Отчёт.pdf", "archived report")],
+    )?;
+
+    let mut db = initialize(&temp.path().join("index.sqlite3"))?;
+    let root_id = add_source(&db, root.to_str().unwrap())?;
+    let nested_id = add_source(&db, nested.to_str().unwrap())?;
+    let heartbeat = temp.path().join("heartbeat");
+    scan(&mut db, root_id, None, &heartbeat)?;
+    scan(&mut db, nested_id, None, &heartbeat)?;
+
+    // Overlapping sources deduplicate both disk files and archive entries.
+    let all = search(&db, "отчет *.pdf", 0)?.0;
+    assert_eq!(all.len(), 3);
+    let file_hits = all.iter().filter(|hit| hit.kind == HitKind::File).count();
+    let archive_hits = all
+        .iter()
+        .filter(|hit| hit.kind == HitKind::ArchiveMember)
+        .count();
+    assert_eq!((file_hits, archive_hits), (2, 1));
+    // Exact filename match ranks disk file alongside archive member cleanly.
+    assert_eq!(all[0].kind, HitKind::File);
+    assert!(all[0].archive.ends_with("nested/Отчёт.pdf"));
+    let target = open_target(Path::new(&all[0].archive))?;
+    assert_eq!(target, nested.join("Отчёт.pdf"));
+
+    let files_only = search_scoped(
+        &db,
+        "отчет *.pdf",
+        &SearchScope {
+            source: Some(nested_id),
+            kind: SearchKind::Files,
+            ..Default::default()
+        },
+        0,
+    )?
+    .0;
+    assert_eq!(files_only.len(), 1);
+    assert_eq!(files_only[0].kind, HitKind::File);
+    assert_eq!(files_only[0].member, "Отчёт.pdf");
+
+    let archives_only = search_scoped(
+        &db,
+        "отчет *.pdf",
+        &SearchScope {
+            source: Some(nested_id),
+            kind: SearchKind::Archives,
+            ..Default::default()
+        },
+        0,
+    )?
+    .0;
+    assert_eq!(archives_only.len(), 1);
+    assert_eq!(archives_only[0].kind, HitKind::ArchiveMember);
+    assert_eq!(archives_only[0].member, "Архив/Отчёт.pdf");
+
+    // Archive files themselves are also searchable on disk.
+    let zip_file = search_scoped(
+        &db,
+        "bundle *.zip",
+        &SearchScope {
+            source: Some(nested_id),
+            kind: SearchKind::Files,
+            ..Default::default()
+        },
+        0,
+    )?
+    .0;
+    assert_eq!(zip_file.len(), 1);
+    assert_eq!(zip_file[0].kind, HitKind::File);
+
+    // Partial scan preserves regular files in unreadable subtrees while pruning deleted files.
+    fs::remove_file(nested.join("Отчёт.pdf"))?;
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0))?;
+    let denied = fs::read_dir(&blocked).is_err();
+    scan(&mut db, root_id, None, &heartbeat)?;
+    scan(&mut db, nested_id, None, &heartbeat)?;
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700))?;
+    let remaining_files = search_scoped(
+        &db,
+        "отчет *.pdf",
+        &SearchScope {
+            kind: SearchKind::Files,
+            ..Default::default()
+        },
+        0,
+    )?
+    .0;
+    if denied {
+        assert_eq!(remaining_files.len(), 1);
+        assert_eq!(remaining_files[0].state, PARTIAL);
+        assert!(remaining_files[0].archive.ends_with("Секретный отчёт.pdf"));
+    }
     Ok(())
 }

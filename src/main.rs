@@ -3,7 +3,9 @@ mod space_view;
 use archive_search::disk::{Disk, Drive};
 
 use anyhow::{Context, Result};
-use archive_search::{APP_ID, Hit, NEW, OFFLINE, ONLINE, PAGE_SIZE, PARTIAL, SearchScope};
+use archive_search::{
+    APP_ID, Hit, NEW, OFFLINE, ONLINE, PAGE_SIZE, PARTIAL, SearchKind, SearchScope,
+};
 use gtk::gio::{self, prelude::*};
 use gtk::glib::{self, ControlFlow};
 use gtk::prelude::*;
@@ -169,6 +171,10 @@ struct App {
     pages: gtk::Stack,
     space: Rc<space_view::SpaceView>,
     rebuilding_sources: Cell<bool>,
+    search_kind: Cell<SearchKind>,
+    filter_all: gtk::ToggleButton,
+    filter_files: gtk::ToggleButton,
+    filter_archives: gtk::ToggleButton,
     archive_filter: RefCell<Option<String>>,
     archive_chip: gtk::Button,
     drives: RefCell<Vec<Drive>>,
@@ -306,7 +312,7 @@ impl App {
             if preferred == Some(source.id) {
                 selection = row;
             }
-            let automatic = gtk::CheckButton::with_label("Автообновление ZIP");
+            let automatic = gtk::CheckButton::with_label("Автообновление индекса");
             automatic.set_tooltip_text(Some("При запуске и каждые 30 минут для этого источника"));
             automatic.set_active(source.automatic);
             automatic.set_visible(false);
@@ -384,7 +390,7 @@ impl App {
                     }
                     _ => text.to_owned(),
                 };
-                label.set_text(&format!("ZIP · {message}"));
+                label.set_text(&format!("Индекс · {message}"));
                 label.set_tooltip_text(Some(if source.detail.is_empty() {
                     &message
                 } else {
@@ -396,7 +402,7 @@ impl App {
         self.scan_button.set_label(if active {
             "Остановить"
         } else {
-            "Проверить архивы"
+            "Обновить индекс"
         });
         self.scan_button.set_sensitive(!sources.is_empty());
         self.report.set_sensitive(!sources.is_empty() && !active);
@@ -412,15 +418,15 @@ impl App {
                 .find(|s| !s.is_empty());
             progress.unwrap_or_else(|| {
                 format!(
-                    "Проверяем архивы · В работе: {} · В очереди: {}",
+                    "Индексируем файлы и архивы · В работе: {} · В очереди: {}",
                     scans.len(),
                     queue.len()
                 )
             })
         } else if problems.len() == 1 {
-            format!("{} · Подробнее в отчёте ZIP", problems[0].detail)
+            format!("{} · Подробнее в отчёте", problems[0].detail)
         } else if !problems.is_empty() {
-            format!("С пропусками: {} · Подробнее в отчёте ZIP", problems.len())
+            format!("С пропусками: {} · Подробнее в отчёте", problems.len())
         } else {
             String::new()
         };
@@ -480,6 +486,7 @@ impl App {
 Убрать фильтр по архиву"
         )));
         self.archive_chip.set_visible(true);
+        self.filter_archives.set_active(true);
         self.search.set_text("");
         self.pages.set_visible_child_name("archives");
         self.schedule_search(true);
@@ -665,6 +672,7 @@ impl App {
                 SearchScope {
                     source: self.selected_source(),
                     archive: self.archive_filter.borrow().clone(),
+                    kind: self.search_kind.get(),
                 },
                 self.offset.get(),
             ));
@@ -695,7 +703,10 @@ impl App {
         let previous = self.selected_hit();
         let keep = previous.and_then(|old| {
             hits.iter().position(|new| {
-                old.archive == new.archive && old.member == new.member && old.ordinal == new.ordinal
+                old.kind == new.kind
+                    && old.archive == new.archive
+                    && old.member == new.member
+                    && old.ordinal == new.ordinal
             })
         });
         let count = hits.len();
@@ -748,7 +759,7 @@ impl App {
         let (title, detail) = if !has_sources {
             (
                 "Добавьте папку или диск",
-                "На этой вкладке можно искать файлы внутри ZIP без распаковки. Вкладка «Место на диске» покажет размеры папок и изменения между проверками.",
+                "На этой вкладке можно искать обычные файлы и содержимое ZIP без распаковки. Вкладка «Место на диске» покажет размеры папок и изменения между проверками.",
             )
         } else if let Some(error) = error.as_deref() {
             ("Не удалось выполнить поиск", error)
@@ -756,25 +767,25 @@ impl App {
             && (!self.scans.borrow().is_empty() || !self.queue.borrow().is_empty())
         {
             (
-                "Индексируем архивы",
+                "Индексируем файлы и архивы",
                 "Результаты будут появляться по мере сканирования.",
             )
         } else if query_empty {
             (
-                "Найдите файл внутри ZIP",
+                "Найдите файл на диске или в архиве",
                 "Введите слова в любом порядке. Например, «отчет 2025 *.pdf».",
             )
         } else if self.search_due.get().is_some() || self.generation.get() != self.rendered.get() {
-            ("Ищем в ZIP-архивах…", "")
+            ("Ищем файлы и архивы…", "")
         } else if browsing && query.trim().is_empty() {
             (
                 "В индексе нет файлов этого ZIP",
-                "Обновите индекс ZIP и проверьте состояние источника.",
+                "Обновите индекс и проверьте состояние источника.",
             )
         } else {
             (
                 "Ничего не найдено",
-                "Попробуйте часть имени, уберите одно из слов или выберите все источники.",
+                "Попробуйте часть имени, уберите одно из слов, смените фильтр или выберите все источники.",
             )
         };
         self.empty_title.set_text(title);
@@ -794,13 +805,33 @@ impl App {
 
     fn update_actions(&self) {
         let hit = self.selected_hit();
-        let ready = hit.as_ref().is_some_and(|hit| hit.state != OFFLINE)
-            && self.search_error.borrow().is_none()
+        let settled = self.search_error.borrow().is_none()
             && self.rendered.get() == self.generation.get()
             && !self.action_running.get();
+        let ready = hit.as_ref().is_some_and(|hit| hit.state != OFFLINE) && settled;
+        let is_file = hit.as_ref().is_some_and(Hit::is_file);
+        let is_zip_file = hit.as_ref().is_some_and(|hit| {
+            hit.is_file()
+                && Path::new(&hit.archive)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+        });
+        self.reveal.set_label(if is_file {
+            "Показать файл в Dolphin"
+        } else {
+            "Показать архив в Dolphin"
+        });
         self.reveal.set_sensitive(ready);
         self.open.set_sensitive(ready);
-        self.extract.set_sensitive(ready);
+        if is_zip_file {
+            self.extract.set_label("Содержимое ZIP");
+            self.extract.set_visible(true);
+            self.extract.set_sensitive(settled);
+        } else {
+            self.extract.set_label("Извлечь файл…");
+            self.extract.set_visible(!is_file);
+            self.extract.set_sensitive(ready && !is_file);
+        }
     }
 
     fn action(self: &Rc<Self>, hit: Hit, save: Option<gio::File>) {
@@ -810,13 +841,23 @@ impl App {
         self.update_actions();
         let app = Rc::clone(self);
         glib::MainContext::default().spawn_local(async move {
-            let result = app.extract_and_use(hit, save).await;
+            let result = if hit.is_file() {
+                app.open_regular_file(hit).await
+            } else {
+                app.extract_and_use(hit, save).await
+            };
             app.action_running.set(false);
             app.update_actions();
             if let Err(error) = result {
                 app.failure("Действие с файлом не выполнено", format!("{error:#}"));
             }
         });
+    }
+
+    async fn open_regular_file(&self, hit: Hit) -> Result<()> {
+        let path = archive_search::open_target(Path::new(&hit.archive))?;
+        open_file(&path).await?;
+        Ok(())
     }
 
     async fn extract_and_use(&self, hit: Hit, save: Option<gio::File>) -> Result<()> {
@@ -967,7 +1008,12 @@ fn show_archive(app: &Rc<App>) {
         }
         .await;
         if let Err(error) = attempt {
-            app.failure("Не удалось показать архив в Dolphin", error);
+            let title = if hit.is_file() {
+                "Не удалось показать файл в Dolphin"
+            } else {
+                "Не удалось показать архив в Dolphin"
+            };
+            app.failure(title, error);
         }
     });
 }
@@ -1174,7 +1220,7 @@ fn result_column(view: &gtk::ColumnView, title: &str, file: bool) {
             .and_downcast::<glib::BoxedAnyObject>()
             .expect("hit");
         let hit = boxed.borrow::<Hit>();
-        let path = Path::new(if file { &hit.member } else { &hit.archive });
+        let is_file = hit.is_file();
         let cell = item.child().and_downcast::<gtk::Box>().expect("cell");
         let name = cell
             .first_child()
@@ -1187,41 +1233,71 @@ fn result_column(view: &gtk::ColumnView, title: &str, file: bool) {
         if !file {
             name.remove_css_class("heading");
         }
-        name.set_text(
-            path.file_name()
-                .and_then(|v| v.to_str())
-                .unwrap_or_default(),
-        );
-        let parent = path.parent().and_then(|v| v.to_str()).unwrap_or_default();
-        let parent = if file && parent.is_empty() {
-            "В корне ZIP"
-        } else if !file {
+        if file {
+            let path = Path::new(if is_file { &hit.archive } else { &hit.member });
+            name.set_text(
+                path.file_name()
+                    .and_then(|v| v.to_str())
+                    .unwrap_or_default(),
+            );
+            let sub = if is_file {
+                "На диске"
+            } else {
+                let parent = path.parent().and_then(|v| v.to_str()).unwrap_or_default();
+                if parent.is_empty() {
+                    "В корне ZIP"
+                } else {
+                    parent
+                }
+            };
+            location.set_text(sub);
+            cell.set_tooltip_text(Some(&path.display().to_string()));
+        } else {
+            let disk_path = Path::new(&hit.archive);
+            let parent_dir = disk_path.parent().unwrap_or(Path::new("/"));
+            let title = if is_file {
+                parent_dir
+                    .file_name()
+                    .and_then(|v| v.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("/")
+            } else {
+                disk_path
+                    .file_name()
+                    .and_then(|v| v.to_str())
+                    .unwrap_or_default()
+            };
+            name.set_text(title);
+            let parent = parent_dir.to_str().unwrap_or_default();
             let base = Path::new(&hit.source_path)
                 .parent()
                 .unwrap_or(Path::new("/"));
-            Path::new(parent)
+            let rel_parent = Path::new(parent)
                 .strip_prefix(base)
                 .ok()
                 .and_then(Path::to_str)
                 .filter(|text| !text.is_empty())
-                .unwrap_or(parent)
-        } else {
-            parent
-        };
-        if !file && hit.state != ONLINE {
-            location.set_text(&format!("{} · {parent}", status_text(hit.state)));
-        } else {
-            location.set_text(parent);
-        }
-        cell.set_tooltip_text(Some(&format!(
-            "{}{}",
-            path.display(),
-            if file || hit.detail.is_empty() {
-                String::new()
+                .unwrap_or(parent);
+            let shown = if is_file && rel_parent == title {
+                parent
             } else {
-                format!("\n{}", hit.detail)
+                rel_parent
+            };
+            if hit.state != ONLINE {
+                location.set_text(&format!("{} · {shown}", status_text(hit.state)));
+            } else {
+                location.set_text(shown);
             }
-        )));
+            cell.set_tooltip_text(Some(&format!(
+                "{}{}",
+                disk_path.display(),
+                if hit.detail.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n{}", hit.detail)
+                }
+            )));
+        }
     });
     let column = gtk::ColumnViewColumn::new(Some(title), Some(factory));
     column.set_fixed_width(if file { 240 } else { 190 });
@@ -1359,13 +1435,13 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
     let title = label("Найти файл", Some("page-title"));
     title.set_hexpand(true);
     heading.append(&title);
-    let scan_button = button("Проверить архивы", None);
-    let report = button("Отчёт ZIP", None);
+    let scan_button = button("Обновить индекс", None);
+    let report = button("Отчёт", None);
     report.set_tooltip_text(Some(
-        "Проверенные файлы, пропуски и ошибки для выбранных источников",
+        "Проверенные файлы, архивы, пропуски и ошибки для выбранных источников",
     ));
     scan_button.set_tooltip_text(Some(
-        "Обновить индекс ZIP во всех добавленных папках без распаковки",
+        "Обновить индекс файлов и архивов во всех добавленных папках без распаковки",
     ));
     heading.append(&report);
     heading.append(&scan_button);
@@ -1375,10 +1451,25 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
         .hexpand(true)
         .build();
     main.append(&search);
+    let filter_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    filter_row.set_halign(gtk::Align::Start);
+    let filter_tabs = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    filter_tabs.add_css_class("mode-tabs");
+    let filter_all = gtk::ToggleButton::with_label("Все");
+    filter_all.set_active(true);
+    let filter_files = gtk::ToggleButton::with_label("На диске");
+    filter_files.set_group(Some(&filter_all));
+    let filter_archives = gtk::ToggleButton::with_label("В архивах");
+    filter_archives.set_group(Some(&filter_all));
+    filter_tabs.append(&filter_all);
+    filter_tabs.append(&filter_files);
+    filter_tabs.append(&filter_archives);
     let archive_chip = button("", None);
     archive_chip.set_halign(gtk::Align::Start);
     archive_chip.set_visible(false);
-    main.append(&archive_chip);
+    filter_row.append(&filter_tabs);
+    filter_row.append(&archive_chip);
+    main.append(&filter_row);
     let hits = gio::ListStore::new::<glib::BoxedAnyObject>();
     let selection = gtk::SingleSelection::new(Some(hits.clone()));
     selection.set_autoselect(false);
@@ -1386,7 +1477,7 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
     let view = gtk::ColumnView::new(Some(selection.clone()));
     view.set_show_row_separators(true);
     view.add_css_class("archive-results");
-    result_column(&view, "Файл в архиве", true);
+    result_column(&view, "Файл", true);
     result_column(&view, "Где найден", false);
     let scroll = gtk::ScrolledWindow::builder()
         .vexpand(true)
@@ -1451,7 +1542,7 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
     outer.append(&gtk::Separator::new(gtk::Orientation::Vertical));
     let space =
         space_view::SpaceView::new(&window, &sidebar, snapshots, database.clone(), disk_store);
-    pages.add_titled(&main, Some("archives"), "Поиск в ZIP");
+    pages.add_titled(&main, Some("archives"), "Поиск");
     pages.add_titled(&space.body, Some("space"), "Место на диске");
     outer.append(&pages);
     sidebar_toggle.connect_toggled(move |toggle| sidebar.set_visible(toggle.is_active()));
@@ -1463,6 +1554,10 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
         window,
         pages,
         space,
+        search_kind: Cell::new(SearchKind::All),
+        filter_all,
+        filter_files,
+        filter_archives,
         archive_chip,
         archive_filter: Default::default(),
         rebuilding_sources: Cell::new(false),
@@ -1529,11 +1624,34 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
             if let Some(app) = app.upgrade() {
                 app.archive_filter.replace(None);
                 app.archive_chip.set_visible(false);
+                app.filter_all.set_active(true);
                 app.schedule_search(true);
                 let _ = app.search.grab_focus();
             }
         }
     });
+    for (toggle, kind) in [
+        (&app.filter_all, SearchKind::All),
+        (&app.filter_files, SearchKind::Files),
+        (&app.filter_archives, SearchKind::Archives),
+    ] {
+        toggle.connect_toggled({
+            let app = Rc::downgrade(&app);
+            move |button| {
+                if !button.is_active() {
+                    return;
+                }
+                if let Some(app) = app.upgrade() {
+                    app.search_kind.set(kind);
+                    if kind != SearchKind::Archives && app.archive_filter.borrow().is_some() {
+                        app.archive_filter.replace(None);
+                        app.archive_chip.set_visible(false);
+                    }
+                    app.schedule_search(true);
+                }
+            }
+        });
+    }
     app.pages.connect_visible_child_name_notify({
         let app = Rc::downgrade(&app);
         move |pages| {
@@ -1719,7 +1837,11 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
         let app = Rc::downgrade(&app);
         move |_| {
             if let Some(app) = app.upgrade() {
-                save_dialog(&app);
+                if let Some(hit) = app.selected_hit().filter(Hit::is_file) {
+                    app.browse_archive(Path::new(&hit.archive));
+                } else {
+                    save_dialog(&app);
+                }
             }
         }
     });
@@ -1913,7 +2035,7 @@ mod tests {
         }
         zip.finish()?;
         app.add_path(archive_search::text_path(&folder)?)?;
-        assert_eq!(app.empty_title.text(), "Индексируем архивы");
+        assert_eq!(app.empty_title.text(), "Индексируем файлы и архивы");
         let id = app
             .queue
             .borrow_mut()
@@ -1933,7 +2055,7 @@ mod tests {
         let heartbeat = fixture.path().join("heartbeat");
         archive_search::scan(&mut archive_db, id, None, &heartbeat)?;
         app.source_status()?;
-        assert_eq!(app.empty_title.text(), "Найдите файл внутри ZIP");
+        assert_eq!(app.empty_title.text(), "Найдите файл на диске или в архиве");
         app.search.set_text("нет такого файла");
         wait_until(|| app.empty_title.text() == "Ничего не найдено");
         assert!(!app.result_actions.get_visible());
@@ -2016,9 +2138,52 @@ mod tests {
         assert_eq!(app.pages.visible_child_name().as_deref(), Some("archives"));
         assert!(app.archive_chip.get_visible());
         app.archive_chip.emit_clicked();
-        app.search.set_text("документы/тест");
-        wait_until(|| app.hits.n_items() == 1 && app.rendered.get() == app.generation.get());
+        let first_member = || {
+            app.hits
+                .item(0)
+                .and_downcast::<glib::BoxedAnyObject>()
+                .map(|boxed| boxed.borrow::<Hit>().member.clone())
+        };
+        archive_search::scan(&mut archive_db, id, None, &heartbeat)?;
+        app.search.set_text("план");
+        wait_until(|| {
+            app.hits.n_items() == 1
+                && app.rendered.get() == app.generation.get()
+                && first_member().as_deref() == Some("План работ.txt")
+        });
         app.selection.set_selected(0);
+        let disk_hit = app.selected_hit().unwrap();
+        assert!(disk_hit.is_file());
+        assert_eq!(disk_hit.member, "План работ.txt");
+        assert!(!app.extract.get_visible());
+        assert_eq!(app.reveal.label().as_deref(), Some("Показать файл в Dolphin"));
+        app.filter_archives.set_active(true);
+        wait_until(|| app.empty_title.text() == "Ничего не найдено");
+        app.filter_files.set_active(true);
+        wait_until(|| {
+            app.hits.n_items() == 1
+                && app.rendered.get() == app.generation.get()
+                && first_member().as_deref() == Some("План работ.txt")
+        });
+        app.search.set_text("documents.zip");
+        wait_until(|| {
+            app.hits.n_items() == 1
+                && app.rendered.get() == app.generation.get()
+                && first_member().as_deref() == Some("documents.zip")
+        });
+        app.selection.set_selected(0);
+        assert!(app.extract.get_visible());
+        assert_eq!(app.extract.label().as_deref(), Some("Содержимое ZIP"));
+        app.filter_all.set_active(true);
+        app.search.set_text("документы/тест");
+        wait_until(|| {
+            app.hits.n_items() == 1
+                && app.rendered.get() == app.generation.get()
+                && first_member().as_deref() == Some("Документы/Тест.txt")
+        });
+        app.selection.set_selected(0);
+        assert!(app.extract.get_visible());
+        assert_eq!(app.reveal.label().as_deref(), Some("Показать архив в Dolphin"));
 
         fs::rename(folder, fixture.path().join("offline"))?;
         archive_search::scan(&mut archive_db, id, None, &heartbeat)?;
