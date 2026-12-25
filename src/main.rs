@@ -2156,7 +2156,10 @@ mod tests {
         assert!(disk_hit.is_file());
         assert_eq!(disk_hit.member, "План работ.txt");
         assert!(!app.extract.get_visible());
-        assert_eq!(app.reveal.label().as_deref(), Some("Показать файл в Dolphin"));
+        assert_eq!(
+            app.reveal.label().as_deref(),
+            Some("Показать файл в Dolphin")
+        );
         app.filter_archives.set_active(true);
         wait_until(|| app.empty_title.text() == "Ничего не найдено");
         app.filter_files.set_active(true);
@@ -2183,7 +2186,10 @@ mod tests {
         });
         app.selection.set_selected(0);
         assert!(app.extract.get_visible());
-        assert_eq!(app.reveal.label().as_deref(), Some("Показать архив в Dolphin"));
+        assert_eq!(
+            app.reveal.label().as_deref(),
+            Some("Показать архив в Dolphin")
+        );
 
         fs::rename(folder, fixture.path().join("offline"))?;
         archive_search::scan(&mut archive_db, id, None, &heartbeat)?;
