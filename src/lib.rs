@@ -231,7 +231,12 @@ fn fingerprint(metadata: &Metadata) -> String {
 pub fn database(path: &Path) -> Result<Connection> {
     let connection = Connection::open(path)?;
     connection.busy_timeout(Duration::from_secs(4))?;
-    connection.pragma_update(None, "foreign_keys", "ON")?;
+    connection.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA cache_size = -16384;
+         PRAGMA temp_store = MEMORY;",
+    )?;
     Ok(connection)
 }
 
@@ -398,6 +403,8 @@ pub fn search(db: &Connection, query: &str, offset: i64) -> Result<(Vec<Hit>, bo
 struct Heartbeat {
     path: PathBuf,
     tick: Cell<Instant>,
+    pulse_calls: Cell<u32>,
+    stat_calls: Cell<u32>,
 }
 
 impl Heartbeat {
@@ -405,14 +412,30 @@ impl Heartbeat {
         Self {
             path: path.to_owned(),
             tick: Cell::new(Instant::now()),
+            pulse_calls: Cell::new(0),
+            stat_calls: Cell::new(0),
         }
     }
 
     fn pulse(&self) -> io::Result<()> {
-        self.update(None)
+        let n = self.pulse_calls.get();
+        self.pulse_calls.set(n.wrapping_add(1));
+        if n & 7 != 0 {
+            return Ok(());
+        }
+        self.refresh(None)
     }
 
     fn update(&self, stats: Option<&report::Stats>) -> io::Result<()> {
+        let n = self.stat_calls.get();
+        self.stat_calls.set(n.wrapping_add(1));
+        if n & 127 != 0 {
+            return Ok(());
+        }
+        self.refresh(stats)
+    }
+
+    fn refresh(&self, stats: Option<&report::Stats>) -> io::Result<()> {
         if self.tick.get().elapsed() >= Duration::from_secs(2) {
             if let Some(stats) = stats {
                 fs::write(
@@ -435,57 +458,86 @@ impl Heartbeat {
     }
 }
 
+// Compact chunked bitset (512 bytes per 4,096 rowids) so rescans of huge disks
+// track seen file IDs in ~150 KB per million files instead of keeping every path in RAM.
+#[derive(Default)]
+struct IdBitSet {
+    blocks: HashMap<u64, [u64; 64]>,
+}
+
+impl IdBitSet {
+    fn insert(&mut self, id: i64) {
+        let Ok(n) = u64::try_from(id) else {
+            return;
+        };
+        let block = self.blocks.entry(n >> 12).or_insert([0; 64]);
+        block[((n >> 6) & 63) as usize] |= 1u64 << (n & 63);
+    }
+
+    fn contains(&self, id: i64) -> bool {
+        let Ok(n) = u64::try_from(id) else {
+            return false;
+        };
+        self.blocks
+            .get(&(n >> 12))
+            .is_some_and(|block| (block[((n >> 6) & 63) as usize] & (1u64 << (n & 63))) != 0)
+    }
+}
+
 fn index_archive(
     db: &mut Connection,
     source: i64,
     logical: &Path,
     physical: &Path,
     format: ArchiveFormat,
+    previous: Option<&(i64, String, String)>,
     heartbeat: &Heartbeat,
 ) -> Result<()> {
     let path = text_path(logical)?;
     let current = fingerprint(&fs::symlink_metadata(physical)?);
-    let previous: Option<(i64, String, String)> = db
-        .query_row(
-            "SELECT id, stamp, error FROM archives WHERE source=? AND path=?",
-            params![source, path],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?;
-    if let Some((_, stamp, error)) = &previous {
-        if *stamp == current && error.is_empty() {
-            return Ok(());
-        }
+    if let Some((_, stamp, error)) = previous
+        && *stamp == current
+        && error.is_empty()
+    {
+        return Ok(());
     }
 
-    let (stamp, entries) = match archive::read_entries(physical, format, heartbeat) {
-        Ok(index) => index,
-        Err(error) => {
-            let message = format!("Архив недоступен для чтения: {error}");
-            db.execute(
-                "INSERT INTO archives(source, path, stamp, error) VALUES (?, ?, ?, ?)
-                ON CONFLICT(source,path) DO UPDATE SET error=excluded.error",
-                params![source, path, current, message],
+    let outcome: Result<()> = (|| {
+        let transaction = db.transaction()?;
+        let archive_id: i64 = transaction.query_row(
+            "INSERT INTO archives(source, path, stamp) VALUES (?, ?, ?)
+             ON CONFLICT(source,path) DO UPDATE SET stamp=excluded.stamp, error='' RETURNING id",
+            params![source, path, current],
+            |row| row.get(0),
+        )?;
+        transaction.execute("DELETE FROM entries WHERE archive=?", [archive_id])?;
+        let stamp = {
+            let mut insert = transaction.prepare(
+                "INSERT INTO entries(archive, ordinal, path, folded) VALUES (?, ?, ?, ?)",
             )?;
-            return Err(error);
+            archive::stream_entries(physical, format, heartbeat, |ordinal, name, folded| {
+                insert.execute(params![archive_id, ordinal, name, folded])?;
+                Ok(())
+            })?
+        };
+        if stamp != current {
+            transaction.execute(
+                "UPDATE archives SET stamp=? WHERE id=?",
+                params![stamp, archive_id],
+            )?;
         }
-    };
-    let transaction = db.transaction()?;
-    let archive_id: i64 = transaction.query_row(
-        "INSERT INTO archives(source, path, stamp) VALUES (?, ?, ?)
-         ON CONFLICT(source,path) DO UPDATE SET stamp=excluded.stamp, error='' RETURNING id",
-        params![source, path, stamp],
-        |row| row.get(0),
-    )?;
-    transaction.execute("DELETE FROM entries WHERE archive=?", [archive_id])?;
-    {
-        let mut insert = transaction
-            .prepare("INSERT INTO entries(archive, ordinal, path, folded) VALUES (?, ?, ?, ?)")?;
-        for (ordinal, name, folded) in entries {
-            insert.execute(params![archive_id, ordinal, name, folded])?;
-        }
+        transaction.commit()?;
+        Ok(())
+    })();
+    if let Err(error) = outcome {
+        let message = format!("Архив недоступен для чтения: {error}");
+        db.execute(
+            "INSERT INTO archives(source, path, stamp, error) VALUES (?, ?, ?, ?)
+             ON CONFLICT(source,path) DO UPDATE SET error=excluded.error",
+            params![source, path, current, message],
+        )?;
+        return Err(error);
     }
-    transaction.commit()?;
     Ok(())
 }
 
@@ -506,12 +558,25 @@ fn flush_files(
     db: &mut Connection,
     source: i64,
     pending: &mut Vec<(String, String, String)>,
+    mut seen: Option<&mut IdBitSet>,
 ) -> Result<()> {
     if pending.is_empty() {
         return Ok(());
     }
     let transaction = db.transaction()?;
-    {
+    if let Some(seen) = seen.as_deref_mut() {
+        let mut insert = transaction.prepare(
+            "INSERT INTO files(source, path, rel_path, folded) VALUES (?, ?, ?, ?)
+             ON CONFLICT(source, path) DO UPDATE SET rel_path=excluded.rel_path, folded=excluded.folded
+             RETURNING id",
+        )?;
+        for (path, rel_path, folded) in pending.drain(..) {
+            let id: i64 = insert.query_row(params![source, path, rel_path, folded], |row| {
+                row.get(0)
+            })?;
+            seen.insert(id);
+        }
+    } else {
         let mut insert = transaction.prepare(
             "INSERT INTO files(source, path, rel_path, folded) VALUES (?, ?, ?, ?)
              ON CONFLICT(source, path) DO UPDATE SET rel_path=excluded.rel_path, folded=excluded.folded",
@@ -522,6 +587,17 @@ fn flush_files(
     }
     transaction.commit()?;
     Ok(())
+}
+
+fn lookup_file(
+    db: &Connection,
+    source: i64,
+    path: &str,
+) -> rusqlite::Result<Option<(i64, String)>> {
+    let mut query = db.prepare_cached("SELECT id, rel_path FROM files WHERE source=? AND path=?")?;
+    query
+        .query_row(params![source, path], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()
 }
 
 fn scan_source(
@@ -570,25 +646,34 @@ fn scan_source(
         "UPDATE sources SET mount=? WHERE id=?",
         params![mount.signature, source],
     )?;
-    let excluded: HashSet<_> = mounts
+    let excluded: HashSet<&Path> = mounts
         .iter()
         .filter(|child| child.point != mount.point && child.point.starts_with(&physical))
-        .map(|child| &child.point)
+        .map(|child| child.point.as_path())
         .collect();
     let mut stack = vec![(logical.clone(), physical.clone())];
     let mut gaps = HashSet::new();
-    let mut seen = HashSet::new();
-    let mut stale_files: HashMap<String, (i64, String)> = {
-        let mut existing = db.prepare("SELECT path, id, rel_path FROM files WHERE source=?")?;
-        existing
+    let mut known_archives: HashMap<String, (i64, String, String)> = {
+        let mut query = db.prepare("SELECT path, id, stamp, error FROM archives WHERE source=?")?;
+        query
             .query_map([source], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    (row.get::<_, i64>(1)?, row.get::<_, String>(2)?),
+                    (
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ),
                 ))
             })?
             .collect::<rusqlite::Result<_>>()?
     };
+    let had_files: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM files WHERE source=?)",
+        [source],
+        |row| row.get(0),
+    )?;
+    let mut seen_files = IdBitSet::default();
     let mut pending_files: Vec<(String, String, String)> = Vec::new();
     let started = Instant::now();
     let mut stats = report::Stats::default();
@@ -597,13 +682,13 @@ fn scan_source(
     fs::write(heartbeat, b"")?;
     let progress = Heartbeat::new(heartbeat);
 
-    while let Some((logical_dir, physical_dir)) = stack.pop() {
+    while let Some((mut logical_buf, mut physical_buf)) = stack.pop() {
         progress.update(Some(&stats))?;
-        let directory = match fs::read_dir(&physical_dir) {
+        let directory = match fs::read_dir(&physical_buf) {
             Ok(dir) => dir,
             Err(error) => {
-                stats.problem(&logical_dir, &error.into());
-                gaps.insert(logical_dir);
+                stats.problem(&logical_buf, &error.into());
+                gaps.insert(logical_buf);
                 continue;
             }
         };
@@ -614,56 +699,83 @@ fn scan_source(
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
-                    stats.problem(&logical_dir, &error.into());
-                    gaps.insert(logical_dir.clone());
+                    stats.problem(&logical_buf, &error.into());
+                    gaps.insert(logical_buf.clone());
                     continue;
                 }
             };
-            let file = entry.path();
-            let name = logical_dir.join(entry.file_name());
-            if excluded.contains(&file) {
-                stats.mount(&name);
-                continue;
-            }
-            let relative = name.strip_prefix(&logical)?;
-            if rules.matches(relative) {
-                stats.exclude(&name);
-                continue;
-            }
-            let kind = match entry.file_type() {
-                Ok(kind) => kind,
-                Err(error) => {
-                    stats.problem(&name, &error.into());
-                    gaps.insert(name);
-                    continue;
+            let file_name = entry.file_name();
+            physical_buf.push(&file_name);
+            logical_buf.push(&file_name);
+            let step: Result<()> = (|| {
+                if !excluded.is_empty() && excluded.contains(physical_buf.as_path()) {
+                    stats.mount(&logical_buf);
+                    return Ok(());
                 }
-            };
-            if kind.is_dir() {
-                stack.push((name, file));
-            } else if kind.is_file() {
-                stats.files += 1;
-                if let (Some(text), Some(rel_text)) = (name.to_str(), relative.to_str()) {
-                    let unchanged = stale_files
-                        .remove(text)
-                        .is_some_and(|(_, old_rel)| old_rel == rel_text);
-                    if !unchanged {
-                        pending_files.push((text.to_owned(), rel_text.to_owned(), fold(text)));
-                        if pending_files.len() >= 4096 {
-                            flush_files(db, source, &mut pending_files)?;
+                let relative = logical_buf.strip_prefix(&logical)?;
+                if rules.matches(relative) {
+                    stats.exclude(&logical_buf);
+                    return Ok(());
+                }
+                let kind = match entry.file_type() {
+                    Ok(kind) => kind,
+                    Err(error) => {
+                        stats.problem(&logical_buf, &error.into());
+                        gaps.insert(logical_buf.clone());
+                        return Ok(());
+                    }
+                };
+                if kind.is_dir() {
+                    stack.push((logical_buf.clone(), physical_buf.clone()));
+                } else if kind.is_file() {
+                    stats.files += 1;
+                    let text = logical_buf.to_str();
+                    if let (Some(text), Some(rel_text)) = (text, relative.to_str()) {
+                        let unchanged = if had_files {
+                            match lookup_file(db, source, text)? {
+                                Some((id, old_rel)) if old_rel == rel_text => {
+                                    seen_files.insert(id);
+                                    true
+                                }
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        };
+                        if !unchanged {
+                            pending_files.push((text.to_owned(), rel_text.to_owned(), fold(text)));
+                            if pending_files.len() >= 4096 {
+                                flush_files(
+                                    db,
+                                    source,
+                                    &mut pending_files,
+                                    had_files.then_some(&mut seen_files),
+                                )?;
+                            }
                         }
                     }
+                    let Some(format) = detect_archive(&physical_buf) else {
+                        return Ok(());
+                    };
+                    stats.archives += 1;
+                    let previous = text.and_then(|t| known_archives.remove(t));
+                    if let Err(error) = index_archive(
+                        db,
+                        source,
+                        &logical_buf,
+                        &physical_buf,
+                        format,
+                        previous.as_ref(),
+                        &progress,
+                    ) {
+                        stats.problem(&logical_buf, &error);
+                    }
                 }
-                let Some(format) = detect_archive(&file) else {
-                    continue;
-                };
-                stats.archives += 1;
-                if let Some(text) = name.to_str() {
-                    seen.insert(text.to_owned());
-                }
-                if let Err(error) = index_archive(db, source, &name, &file, format, &progress) {
-                    stats.problem(&name, &error);
-                }
-            }
+                Ok(())
+            })();
+            physical_buf.pop();
+            logical_buf.pop();
+            step?;
         }
     }
 
@@ -680,39 +792,58 @@ fn scan_source(
         );
     }
 
-    flush_files(db, source, &mut pending_files)?;
+    flush_files(
+        db,
+        source,
+        &mut pending_files,
+        had_files.then_some(&mut seen_files),
+    )?;
 
     let transaction = db.transaction()?;
     {
-        let known = {
-            let mut entries = transaction.prepare("SELECT id,path FROM archives WHERE source=?")?;
-            entries
-                .query_map([source], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let mut delete = transaction.prepare("DELETE FROM archives WHERE id=?")?;
-        for (id, path) in known {
-            progress.update(Some(&stats))?;
-            if scanned_root
-                && !seen.contains(&path)
-                && !Path::new(&path)
-                    .ancestors()
-                    .any(|parent| gaps.contains(parent))
-            {
-                delete.execute([id])?;
+        if scanned_root && !known_archives.is_empty() {
+            let mut delete = transaction.prepare("DELETE FROM archives WHERE id=?")?;
+            for (path, (id, _, _)) in known_archives {
+                progress.update(Some(&stats))?;
+                if gaps.is_empty()
+                    || !Path::new(&path)
+                        .ancestors()
+                        .any(|parent| gaps.contains(parent))
+                {
+                    delete.execute([id])?;
+                }
             }
         }
-        let mut delete_file = transaction.prepare("DELETE FROM files WHERE id=?")?;
-        for (path, (id, _)) in stale_files {
-            progress.update(Some(&stats))?;
-            if scanned_root
-                && !Path::new(&path)
-                    .ancestors()
-                    .any(|parent| gaps.contains(parent))
+        if had_files && scanned_root {
+            let mut to_delete = Vec::new();
             {
-                delete_file.execute([id])?;
+                let mut existing =
+                    transaction.prepare("SELECT id, path FROM files WHERE source=?")?;
+                let mut rows = existing.query([source])?;
+                while let Some(row) = rows.next()? {
+                    progress.update(Some(&stats))?;
+                    let id: i64 = row.get(0)?;
+                    if seen_files.contains(id) {
+                        continue;
+                    }
+                    if !gaps.is_empty() {
+                        let path: String = row.get(1)?;
+                        if Path::new(&path)
+                            .ancestors()
+                            .any(|parent| gaps.contains(parent))
+                        {
+                            continue;
+                        }
+                    }
+                    to_delete.push(id);
+                }
+            }
+            if !to_delete.is_empty() {
+                let mut delete_file = transaction.prepare("DELETE FROM files WHERE id=?")?;
+                for id in to_delete {
+                    progress.update(Some(&stats))?;
+                    delete_file.execute([id])?;
+                }
             }
         }
     }
@@ -782,5 +913,27 @@ mod tests {
         assert_eq!(archive.len(), 1);
         assert!(heartbeat.path.is_file());
         Ok(())
+    }
+
+    #[test]
+    fn id_bitset_handles_chunk_boundaries_and_invalid_ids() {
+        let mut set = IdBitSet::default();
+        for id in [1, 63, 64, 4095, 4096, 4097, 1_000_000] {
+            set.insert(id);
+        }
+        for id in [1, 63, 64, 4095, 4096, 4097, 1_000_000] {
+            assert!(set.contains(id), "missing id {id}");
+        }
+        for id in [-5, 0, 2, 62, 65, 4094, 4098, 999_999] {
+            assert!(!set.contains(id), "unexpected id {id}");
+        }
+        set.insert(-1);
+        assert!(!set.contains(-1));
+    }
+
+    #[test]
+    fn fold_ascii_fast_path_matches_unicode_folding() {
+        assert_eq!(fold("Reports/2025/DOC.PDF"), "reports/2025/doc.pdf");
+        assert_eq!(fold("Отчёт/Ёлка.TXT"), "отчет/елка.txt");
     }
 }

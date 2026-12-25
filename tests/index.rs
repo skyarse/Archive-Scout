@@ -503,3 +503,60 @@ fn unified_search_indexes_regular_files_alongside_archives_and_respects_filters(
     }
     Ok(())
 }
+
+#[test]
+fn incremental_rescan_keeps_unchanged_prunes_deleted_and_rolls_back_broken_archive() -> Result<()> {
+    use archive_search::{SearchKind, SearchScope, search_scoped};
+
+    let temp = tempdir()?;
+    let root = temp.path().join("tree");
+    fs::create_dir_all(root.join("keep"))?;
+    fs::create_dir_all(root.join("drop"))?;
+    fs::write(root.join("keep/stable.txt"), b"ok")?;
+    fs::write(root.join("drop/vanish.txt"), b"bye")?;
+    let archive = root.join("pack.zip");
+    write_zip(&archive, &[("inside/original.txt", "v1")])?;
+    let gone_archive = root.join("drop/removed.zip");
+    write_zip(&gone_archive, &[("old/member.txt", "gone")])?;
+
+    let mut db = initialize(&temp.path().join("index.sqlite3"))?;
+    let id = add_source(&db, root.to_str().unwrap())?;
+    let heartbeat = temp.path().join("heartbeat");
+
+    // First scan uses the initial-scan fast path (no prior files).
+    scan(&mut db, id, None, &heartbeat)?;
+    assert_eq!(search(&db, "stable.txt", 0)?.0.len(), 1);
+    assert_eq!(search(&db, "vanish.txt", 0)?.0.len(), 1);
+    assert_eq!(search(&db, "original.txt", 0)?.0.len(), 1);
+    assert_eq!(search(&db, "member.txt", 0)?.0.len(), 1);
+
+    // Rescan exercises IdBitSet tracking, pruning, and streaming rollback on corrupt archive.
+    fs::remove_file(root.join("drop/vanish.txt"))?;
+    fs::remove_file(&gone_archive)?;
+    fs::write(root.join("keep/added.txt"), b"new")?;
+    fs::write(&archive, b"corrupted zip bytes")?;
+    scan(&mut db, id, None, &heartbeat)?;
+
+    let files = search_scoped(
+        &db,
+        "*.txt",
+        &SearchScope {
+            source: Some(id),
+            kind: SearchKind::Files,
+            ..Default::default()
+        },
+        0,
+    )?
+    .0;
+    let names: Vec<_> = files.iter().map(|h| h.member.as_str()).collect();
+    assert!(names.contains(&"keep/stable.txt"));
+    assert!(names.contains(&"keep/added.txt"));
+    assert!(!names.contains(&"drop/vanish.txt"));
+
+    // Removed archive is pruned, while corrupted archive keeps prior entries as PARTIAL.
+    assert!(search(&db, "member.txt", 0)?.0.is_empty());
+    let preserved = search(&db, "original.txt", 0)?.0;
+    assert_eq!(preserved.len(), 1);
+    assert_eq!(preserved[0].state, PARTIAL);
+    Ok(())
+}

@@ -8,6 +8,9 @@ use unicode_casefold::UnicodeCaseFold;
 use unicode_normalization::UnicodeNormalization;
 
 pub fn fold(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
     text.nfc()
         .case_fold()
         .map(|c| if c == 'ё' { 'е' } else { c })

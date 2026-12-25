@@ -78,6 +78,9 @@ impl Store {
         db.execute_batch(
             "PRAGMA foreign_keys = ON;
              PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA cache_size = -16384;
+             PRAGMA temp_store = MEMORY;
              CREATE TABLE IF NOT EXISTS sources (
                  id INTEGER PRIMARY KEY,
                  path BLOB NOT NULL UNIQUE,
@@ -121,6 +124,10 @@ impl Store {
     pub fn reader(file: &Path) -> Result<Self> {
         let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.busy_timeout(Duration::from_secs(3))?;
+        db.execute_batch(
+            "PRAGMA cache_size = -16384;
+             PRAGMA temp_store = MEMORY;",
+        )?;
         Ok(Self { db })
     }
 

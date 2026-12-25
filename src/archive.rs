@@ -88,14 +88,15 @@ impl Seek for ArchiveReader<'_> {
     }
 }
 
-pub(crate) fn read_entries(
+pub(crate) fn stream_entries(
     path: &Path,
     format: ArchiveFormat,
     heartbeat: &Heartbeat,
-) -> Result<(String, Vec<(usize, String, String)>)> {
+    on_entry: impl FnMut(usize, &str, &str) -> Result<()>,
+) -> Result<String> {
     match format {
-        ArchiveFormat::Zip => read_zip_entries(path, heartbeat),
-        other => read_libarchive_entries(path, other, heartbeat),
+        ArchiveFormat::Zip => stream_zip_entries(path, heartbeat, on_entry),
+        other => stream_libarchive_entries(path, other, heartbeat, on_entry),
     }
 }
 
@@ -113,30 +114,38 @@ pub(crate) fn extract_member(
     }
 }
 
-fn read_zip_entries(
+fn stream_zip_entries(
     path: &Path,
     heartbeat: &Heartbeat,
-) -> Result<(String, Vec<(usize, String, String)>)> {
+    mut on_entry: impl FnMut(usize, &str, &str) -> Result<()>,
+) -> Result<String> {
     let file = File::open(path)?;
     let before = fingerprint(&file.metadata()?);
     let archive = ZipArchive::new(ArchiveReader {
         file: &file,
         heartbeat,
     })?;
-    let mut entries = Vec::with_capacity(archive.len());
+    let mut normalized = String::new();
     for (ordinal, name) in archive.file_names().enumerate() {
         let name = name?;
         heartbeat.pulse()?;
         if !name.ends_with(['/', '\\']) {
-            let name = name.replace('\\', "/");
-            entries.push((ordinal, name.clone(), fold(&name)));
+            let clean = if name.contains('\\') {
+                normalized.clear();
+                normalized.push_str(&name.replace('\\', "/"));
+                normalized.as_str()
+            } else {
+                name
+            };
+            let folded = fold(clean);
+            on_entry(ordinal, clean, &folded)?;
         }
     }
     ensure!(
         before == fingerprint(&file.metadata()?) && before == fingerprint(&fs::metadata(path)?),
         "Архив изменился во время чтения"
     );
-    Ok((before, entries))
+    Ok(before)
 }
 
 fn extract_zip(
@@ -498,16 +507,16 @@ unsafe fn is_regular_entry(entry: *mut RawEntry) -> bool {
         && unsafe { archive_entry_hardlink(entry) }.is_null()
 }
 
-fn read_libarchive_entries(
+fn stream_libarchive_entries(
     path: &Path,
     format: ArchiveFormat,
     heartbeat: &Heartbeat,
-) -> Result<(String, Vec<(usize, String, String)>)> {
+    mut on_entry: impl FnMut(usize, &str, &str) -> Result<()>,
+) -> Result<String> {
     let file = File::open(path)?;
     let meta = file.metadata()?;
     let before = fingerprint(&meta);
     let mut archive = LibArchive::open(&file, meta.len(), format, Some(heartbeat))?;
-    let mut entries = Vec::new();
     let mut ordinal = 0usize;
     loop {
         heartbeat.pulse()?;
@@ -526,7 +535,8 @@ fn read_libarchive_entries(
         {
             let name = normalize_member(&raw_name);
             if !name.is_empty() && name != "." {
-                entries.push((index, name.clone(), fold(&name)));
+                let folded = fold(&name);
+                on_entry(index, &name, &folded)?;
             }
         }
     }
@@ -535,7 +545,7 @@ fn read_libarchive_entries(
         before == fingerprint(&file.metadata()?) && before == fingerprint(&fs::metadata(path)?),
         "Архив изменился во время чтения"
     );
-    Ok((before, entries))
+    Ok(before)
 }
 
 fn extract_libarchive(
@@ -826,6 +836,19 @@ mod tests {
         Ok(())
     }
 
+    fn collect_entries(
+        path: &Path,
+        format: ArchiveFormat,
+        heartbeat: &Heartbeat,
+    ) -> Result<(String, Vec<(usize, String)>)> {
+        let mut entries = Vec::new();
+        let stamp = stream_entries(path, format, heartbeat, |ordinal, name, _| {
+            entries.push((ordinal, name.to_owned()));
+            Ok(())
+        })?;
+        Ok((stamp, entries))
+    }
+
     #[test]
     fn indexes_and_extracts_tar_variants_7z_and_rar5() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -845,7 +868,7 @@ mod tests {
         ] {
             let path = temp.path().join(filename);
             write_libarchive_fixture(&path, format, &sample)?;
-            let (stamp, entries) = read_entries(&path, format, &heartbeat)?;
+            let (stamp, entries) = collect_entries(&path, format, &heartbeat)?;
             assert_eq!(entries.len(), 2, "{filename}");
             assert_eq!(entries[0].1, "Папка/Первый.txt");
             assert_eq!(entries[1].1, "Документы/Отчёт.pdf");
@@ -862,7 +885,7 @@ mod tests {
                 ("Документы/Отчёт.pdf", b"rar5 cyrillic payload"),
             ],
         )?;
-        let (stamp, entries) = read_entries(&rar_path, ArchiveFormat::Rar, &heartbeat)?;
+        let (stamp, entries) = collect_entries(&rar_path, ArchiveFormat::Rar, &heartbeat)?;
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[1].1, "Документы/Отчёт.pdf");
         let rar_dest = temp.path().join("out-rar.pdf");

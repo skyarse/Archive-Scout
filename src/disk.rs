@@ -292,39 +292,58 @@ fn mount_scope(base: &Path, mount_id: u64) -> io::Result<String> {
     Ok(boundaries.join(","))
 }
 
-fn open_at(dir: &File, name: &OsStr, flags: libc::c_int) -> io::Result<File> {
-    let name = CString::new(name.as_bytes())?;
-    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
+fn with_cstr<T>(
+    name: &OsStr,
+    f: impl FnOnce(*const libc::c_char) -> io::Result<T>,
+) -> io::Result<T> {
+    let bytes = name.as_bytes();
+    if bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Имя файла содержит нулевой байт.",
+        ));
     }
-    Ok(unsafe { File::from_raw_fd(fd) })
+    if bytes.len() < 512 {
+        let mut stack = [0u8; 512];
+        stack[..bytes.len()].copy_from_slice(bytes);
+        f(stack.as_ptr().cast())
+    } else {
+        let heap = CString::new(bytes)?;
+        f(heap.as_ptr())
+    }
+}
+
+fn open_at(dir: &File, name: &OsStr, flags: libc::c_int) -> io::Result<File> {
+    with_cstr(name, |ptr| {
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), ptr, flags | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { File::from_raw_fd(fd) })
+    })
 }
 
 fn stat(dir: &File, name: &OsStr) -> io::Result<libc::statx> {
-    let name = CString::new(name.as_bytes())?;
-    let mut value = std::mem::MaybeUninit::zeroed();
-    let flags = libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT;
-    let bits = libc::STATX_BASIC_STATS | libc::STATX_MNT_ID;
-    let result = unsafe {
-        libc::statx(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            flags,
-            bits,
-            value.as_mut_ptr(),
-        )
-    };
-    if result != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let value = unsafe { value.assume_init() };
-    if value.stx_mask & libc::STATX_MNT_ID == 0 {
-        return Err(io::Error::other(
-            "Ядро не вернуло идентификатор точки монтирования.",
-        ));
-    }
-    Ok(value)
+    with_cstr(name, |ptr| {
+        let mut value = std::mem::MaybeUninit::zeroed();
+        let flags = libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT;
+        let bits = libc::STATX_TYPE
+            | libc::STATX_INO
+            | libc::STATX_NLINK
+            | libc::STATX_BLOCKS
+            | libc::STATX_MNT_ID;
+        let result = unsafe { libc::statx(dir.as_raw_fd(), ptr, flags, bits, value.as_mut_ptr()) };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let value = unsafe { value.assume_init() };
+        if value.stx_mask & libc::STATX_MNT_ID == 0 {
+            return Err(io::Error::other(
+                "Ядро не вернуло идентификатор точки монтирования.",
+            ));
+        }
+        Ok(value)
+    })
 }
 
 fn directory_flags() -> libc::c_int {
@@ -518,8 +537,9 @@ pub fn walk(
         report: Report::default(),
         hard_links: HashSet::new(),
         link_entries: 0,
+        path: PathBuf::new(),
     };
-    let bytes = context.directory(&root.file, Path::new(""), &root.stat)?;
+    let bytes = context.directory(&root.file, &root.stat)?;
     let reopened = Root::open(path).map_err(|_| unavailable(path))?;
     let after = reopened.key()?;
     if before.mount_id != after.mount_id || before.fingerprint() != after.fingerprint() {
@@ -553,6 +573,7 @@ struct Walk<'a> {
     report: Report,
     hard_links: HashSet<u64>,
     link_entries: u64,
+    path: PathBuf,
 }
 
 pub fn directory_identity(path: &Path) -> io::Result<(u32, u32, u64)> {
@@ -562,9 +583,10 @@ pub fn directory_identity(path: &Path) -> io::Result<(u32, u32, u64)> {
 }
 
 impl Walk<'_> {
-    fn skip(&mut self, path: &Path, error: io::Error) -> io::Result<()> {
-        self.report.skip(&self.base.join(path), error);
-        (self.record)(Event::Gap(path))
+    fn skip_current(&mut self, error: io::Error) -> io::Result<()> {
+        let full = self.base.join(&self.path);
+        self.report.skip(&full, error);
+        (self.record)(Event::Gap(&self.path))
     }
 
     fn count(&mut self, bytes: u64) {
@@ -575,7 +597,74 @@ impl Walk<'_> {
         }
     }
 
-    fn directory(&mut self, dir: &File, path: &Path, info: &libc::statx) -> io::Result<u64> {
+    fn visit_entry(&mut self, dir: &File, name: &OsStr, bytes: &mut u64) -> io::Result<()> {
+        if self.rules.matches(&self.path) {
+            self.report.stats.exclude(&self.base.join(&self.path));
+            return Ok(());
+        }
+        let info = match stat(dir, name) {
+            Ok(info) => info,
+            Err(error) => {
+                self.skip_current(error)?;
+                return Ok(());
+            }
+        };
+        if info.stx_mnt_id != self.mount_id
+            || (info.stx_dev_major, info.stx_dev_minor) != self.device
+        {
+            self.report.stats.mount(&self.base.join(&self.path));
+            return Ok(());
+        }
+        let identity = (info.stx_dev_major, info.stx_dev_minor, info.stx_ino);
+        match info.stx_mode & libc::S_IFMT as u16 {
+            mode if mode == libc::S_IFDIR as u16 => {
+                if self.excluded == Some(identity) {
+                    return Ok(());
+                }
+                let opened = open_at(dir, name, libc::O_PATH | directory_flags()).and_then(|file| {
+                    let opened_info = stat(&file, OsStr::new(""))?;
+                    if opened_info.stx_mnt_id != self.mount_id
+                        || opened_info.stx_ino != info.stx_ino
+                    {
+                        return Err(io::Error::other("Папка изменилась во время обхода."));
+                    }
+                    Ok(file)
+                });
+                match opened {
+                    Ok(file) => {
+                        *bytes = bytes.saturating_add(self.directory(&file, &info)?);
+                    }
+                    Err(error) => self.skip_current(error)?,
+                }
+            }
+            mode if mode == libc::S_IFREG as u16 => {
+                self.report.stats.files += 1;
+                if crate::is_archive(&self.path) {
+                    self.report.stats.archives += 1;
+                }
+                let linked = info.stx_nlink > 1;
+                self.link_entries += u64::from(linked);
+                let allocated = if !linked || self.hard_links.insert(info.stx_ino) {
+                    info.stx_blocks.saturating_mul(512)
+                } else {
+                    0
+                };
+                self.count(allocated);
+                *bytes = bytes.saturating_add(allocated);
+                (self.record)(Event::Entry(Entry {
+                    path: &self.path,
+                    directory: false,
+                    bytes: allocated,
+                    certain: true,
+                    linked,
+                }))?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn directory(&mut self, dir: &File, info: &libc::statx) -> io::Result<u64> {
         check_cancel(self.cancelled)?;
         let skipped_before = self.report.skipped;
         let links_before = self.link_entries;
@@ -590,85 +679,24 @@ impl Walk<'_> {
                     check_cancel(self.cancelled)?;
                     match entry {
                         Ok(entry) => names.push(entry.file_name()),
-                        Err(error) => self.skip(path, error)?,
+                        Err(error) => self.skip_current(error)?,
                     }
                 }
             }
-            Err(error) if path.as_os_str().is_empty() => return Err(error),
-            Err(error) => self.skip(path, error)?,
+            Err(error) if self.path.as_os_str().is_empty() => return Err(error),
+            Err(error) => self.skip_current(error)?,
         }
         names.sort_unstable();
         for name in names {
             check_cancel(self.cancelled)?;
-            let child = path.join(&name);
-            if self.rules.matches(&child) {
-                self.report.stats.exclude(&self.base.join(&child));
-                continue;
-            }
-            let info = match stat(dir, &name) {
-                Ok(info) => info,
-                Err(error) => {
-                    self.skip(&child, error)?;
-                    continue;
-                }
-            };
-            if info.stx_mnt_id != self.mount_id
-                || (info.stx_dev_major, info.stx_dev_minor) != self.device
-            {
-                self.report.stats.mount(&self.base.join(&child));
-                continue;
-            }
-            let identity = (info.stx_dev_major, info.stx_dev_minor, info.stx_ino);
-            match info.stx_mode & libc::S_IFMT as u16 {
-                mode if mode == libc::S_IFDIR as u16 => {
-                    if self.excluded == Some(identity) {
-                        continue;
-                    }
-                    let opened =
-                        open_at(dir, &name, libc::O_PATH | directory_flags()).and_then(|file| {
-                            let opened_info = stat(&file, OsStr::new(""))?;
-                            if opened_info.stx_mnt_id != self.mount_id
-                                || opened_info.stx_ino != info.stx_ino
-                            {
-                                return Err(io::Error::other("Папка изменилась во время обхода."));
-                            }
-                            Ok(file)
-                        });
-                    match opened {
-                        Ok(file) => {
-                            bytes = bytes.saturating_add(self.directory(&file, &child, &info)?)
-                        }
-                        Err(error) => self.skip(&child, error)?,
-                    }
-                }
-                mode if mode == libc::S_IFREG as u16 => {
-                    self.report.stats.files += 1;
-                    if crate::is_archive(&child) {
-                        self.report.stats.archives += 1;
-                    }
-                    let linked = info.stx_nlink > 1;
-                    self.link_entries += u64::from(linked);
-                    let allocated = if !linked || self.hard_links.insert(info.stx_ino) {
-                        info.stx_blocks.saturating_mul(512)
-                    } else {
-                        0
-                    };
-                    self.count(allocated);
-                    bytes = bytes.saturating_add(allocated);
-                    (self.record)(Event::Entry(Entry {
-                        path: &child,
-                        directory: false,
-                        bytes: allocated,
-                        certain: true,
-                        linked,
-                    }))?;
-                }
-                _ => {}
-            }
+            self.path.push(&name);
+            let result = self.visit_entry(dir, &name, &mut bytes);
+            self.path.pop();
+            result?;
         }
-        if !path.as_os_str().is_empty() {
+        if !self.path.as_os_str().is_empty() {
             (self.record)(Event::Entry(Entry {
-                path,
+                path: &self.path,
                 directory: true,
                 bytes,
                 certain: self.report.skipped == skipped_before,
