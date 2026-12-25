@@ -195,3 +195,368 @@ fn retains_index_after_real_unmount() -> Result<()> {
     assert_eq!(search(&db, "monthly", 0)?.0[0].state, OFFLINE);
     Ok(())
 }
+
+#[test]
+fn ranks_names_and_combines_words_extensions_and_scopes() -> Result<()> {
+    use archive_search::{SearchScope, search_scoped};
+    let tmp = tempdir()?;
+    let one = tmp.path().join("one");
+    let two = tmp.path().join("two");
+    fs::create_dir(&one)?;
+    fs::create_dir(&two)?;
+    let first = one.join("Счета.zip");
+    let second = two.join("другие.zip");
+    write_zip(
+        &first,
+        &[
+            ("2025/ОТЧЁТ.PDF", "a"),
+            ("2025/черновой отчёт.pdf", "b"),
+            ("2025/отчёт.txt", "c"),
+            ("2024/отчёт.pdf", "d"),
+            ("отчёт/2025/скан.pdf", "e"),
+        ],
+    )?;
+    write_zip(&second, &[("2025/отчет.pdf", "f")])?;
+    let mut db = initialize(&tmp.path().join("index.sqlite"))?;
+    let sid = add_source(&db, one.to_str().unwrap())?;
+    let other = add_source(&db, two.to_str().unwrap())?;
+    for id in [sid, other] {
+        scan(&mut db, id, None, &tmp.path().join("heartbeat"))?;
+    }
+    let scope = SearchScope {
+        source: Some(sid),
+        archive: None,
+        ..Default::default()
+    };
+    let hits = search_scoped(&db, "отчет *.pdf 2025", &scope, 0)?.0;
+    assert_eq!(hits.len(), 3);
+    assert_eq!(hits[0].member, "2025/ОТЧЁТ.PDF");
+    assert_eq!(hits[2].member, "отчёт/2025/скан.pdf");
+    assert_eq!(search(&db, "*.pDf 2025 счетА", 0)?.0.len(), 3);
+    let archive = SearchScope {
+        source: Some(sid),
+        archive: Some(first.to_str().unwrap().into()),
+        ..Default::default()
+    };
+    assert_eq!(search_scoped(&db, "", &archive, 0)?.0.len(), 5);
+    assert_eq!(search_scoped(&db, "*.txt", &archive, 0)?.0.len(), 1);
+    assert_eq!(search(&db, "%_", 0)?.0.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn old_index_normalizes_yo_before_searching_without_a_rescan() -> Result<()> {
+    let tmp = tempdir()?;
+    let path = tmp.path().join("index.sqlite");
+    let db = initialize(&path)?;
+    db.execute_batch(
+        "PRAGMA user_version=0;
+        INSERT INTO sources(id,path,state) VALUES (1,'/unmounted',2);
+        INSERT INTO archives(id,source,path,stamp) VALUES (1,1,'/unmounted/one.zip','stamp');
+        INSERT INTO entries(archive,ordinal,path,folded) VALUES (1,0,'Отчёт.pdf','отчёт.pdf');",
+    )?;
+    drop(db);
+    let db = initialize(&path)?;
+    let hits = search(&db, "отчет", 0)?.0;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].state, OFFLINE);
+    assert_eq!(hits[0].member, "Отчёт.pdf");
+    Ok(())
+}
+
+#[test]
+fn partial_scan_only_preserves_unreadable_subtree() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempdir()?;
+    let root = temp.path().join("root");
+    let hidden = root.join("private");
+    fs::create_dir_all(&hidden)?;
+    let removed = root.join("gone.zip");
+    write_zip(&removed, &[("deleted.txt", "x")])?;
+    write_zip(&hidden.join("saved.zip"), &[("retained.txt", "x")])?;
+    let mut db = initialize(&temp.path().join("index.sqlite"))?;
+    let id = add_source(&db, root.to_str().unwrap())?;
+    let beat = temp.path().join("beat");
+    scan(&mut db, id, None, &beat)?;
+    fs::remove_file(removed)?;
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0))?;
+    let denied = fs::read_dir(&hidden).is_err();
+    scan(&mut db, id, None, &beat)?;
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700))?;
+    assert!(search(&db, "deleted.txt", 0)?.0.is_empty());
+    let saved = search(&db, "retained.txt", 0)?.0;
+    assert_eq!(saved.len(), 1);
+    if denied {
+        assert_eq!(saved[0].state, PARTIAL);
+        let body = archive_search::report::read(&db, id)?.unwrap();
+        assert!(
+            body.contains("Нет доступа: 1")
+                && body.contains("Ошибок: 0")
+                && body.contains("private")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn alias_root_works_for_both_views_even_when_disconnected() -> Result<()> {
+    use archive_search::{SearchScope, disk, search_scoped, snapshots::Store};
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::AtomicBool;
+    let temp = tempdir()?;
+    let root = temp.path().join("real");
+    fs::create_dir(&root)?;
+    let link = temp.path().join("alias");
+    symlink("real", &link)?;
+    symlink(&root, root.join("loop"))?;
+    write_zip(&root.join("one.zip"), &[("file.txt", "a")])?;
+    assert_eq!(
+        disk::root_key(&link)?.fingerprint(),
+        disk::root_key(&root)?.fingerprint()
+    );
+    let mut db = initialize(&temp.path().join("index.sqlite"))?;
+    let id = add_source(&db, link.to_str().unwrap())?;
+    scan(&mut db, id, None, &temp.path().join("hb"))?;
+    fs::create_dir(temp.path().join("data"))?;
+    let file = temp.path().join("data/history.sqlite");
+    let mut store = Store::open(&file).unwrap();
+    store.add_source(&link, &file).unwrap();
+    let source = store.source(&link).unwrap().unwrap();
+    store
+        .scan(&source, None, &AtomicBool::new(false), |_| {})
+        .unwrap();
+    fs::rename(&root, temp.path().join("removed"))?;
+    scan(&mut db, id, None, &temp.path().join("hb"))?;
+    let scope = SearchScope {
+        source: Some(id),
+        archive: Some(link.join("one.zip").to_str().unwrap().into()),
+        ..Default::default()
+    };
+    let (hits, _) = search_scoped(&db, "", &scope, 0)?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].state, OFFLINE);
+    Ok(())
+}
+
+#[test]
+fn archive_reports_distinguish_errors_from_exclusions_and_are_replaced() -> Result<()> {
+    use archive_search::report;
+    let temp = tempdir()?;
+    let root = temp.path().join("files");
+    fs::create_dir_all(root.join("hidden"))?;
+    let archive = root.join("hidden/a.zip");
+    write_zip(&archive, &[("file.txt", "contents")])?;
+    fs::write(root.join("bad.zip"), b"not an archive")?;
+    let path = temp.path().join("index.sqlite");
+    let mut db = initialize(&path)?;
+    let id = add_source(&db, root.to_str().unwrap())?;
+    let beat = temp.path().join("beat");
+    scan(&mut db, id, None, &beat)?;
+    let body = report::read(&db, id)?.unwrap();
+    assert!(body.contains("Ошибок: 1") && body.contains("bad.zip"));
+    assert!(body.contains("Архивов: 2") && body.contains("Нет доступа: 0"));
+    assert_eq!(search(&db, "file.txt", 0)?.0.len(), 1);
+    report::set_exclusions(&db, id, "hidden")?;
+    assert!(report::set_exclusions(&db, id, "../files").is_err());
+    assert!(report::set_exclusions(&db, id, "/outside").is_err());
+    fs::remove_file(root.join("bad.zip"))?;
+    drop(db);
+    let mut db = initialize(&path)?;
+    assert_eq!(report::exclusions(&db, id)?, "hidden");
+    scan(&mut db, id, None, &beat)?;
+    let body = report::read(&db, id)?.unwrap();
+    assert!(body.contains("Исключено по правилам: 1") && !body.contains("bad.zip"));
+    assert!(body.contains("hidden"));
+    assert!(search(&db, "file.txt", 0)?.0.is_empty());
+    assert!(archive.is_file());
+    db.execute("DELETE FROM sources WHERE id=?", [id])?;
+    assert!(report::read(&db, id)?.is_none());
+    assert_eq!(report::exclusions(&db, id)?, "");
+    Ok(())
+}
+
+#[test]
+fn stale_disk_selection_does_not_add_any_mounts() -> Result<()> {
+    use archive_search::{catalog, disk, sources};
+    let temp = tempdir()?;
+    let db = initialize(&temp.path().join("index.sqlite"))?;
+    let root = disk::disks()?
+        .into_iter()
+        .find(|d| d.path == Path::new("/"))
+        .unwrap();
+    let mut changed = root.clone();
+    changed.mount_id = u64::MAX;
+    assert!(catalog::add_volumes(&db, &[root.clone(), changed]).is_err());
+    assert!(sources(&db)?.is_empty());
+    let first = catalog::add_volumes(&db, std::slice::from_ref(&root))?;
+    assert_eq!(first, catalog::add_volumes(&db, &[root])?);
+    assert_eq!(sources(&db)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn unified_search_indexes_regular_files_alongside_archives_and_respects_filters() -> Result<()> {
+    use archive_search::{HitKind, SearchKind, SearchScope, open_target, search_scoped};
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempdir()?;
+    let root = temp.path().join("workspace");
+    let nested = root.join("nested");
+    let blocked = root.join("blocked");
+    fs::create_dir_all(&nested)?;
+    fs::create_dir_all(&blocked)?;
+    fs::write(nested.join("Отчёт.pdf"), b"plain disk report")?;
+    fs::write(blocked.join("Секретный отчёт.pdf"), b"restricted")?;
+    write_zip(
+        &nested.join("bundle.zip"),
+        &[("Архив/Отчёт.pdf", "archived report")],
+    )?;
+
+    let mut db = initialize(&temp.path().join("index.sqlite3"))?;
+    let root_id = add_source(&db, root.to_str().unwrap())?;
+    let nested_id = add_source(&db, nested.to_str().unwrap())?;
+    let heartbeat = temp.path().join("heartbeat");
+    scan(&mut db, root_id, None, &heartbeat)?;
+    scan(&mut db, nested_id, None, &heartbeat)?;
+
+    // Overlapping sources deduplicate both disk files and archive entries.
+    let all = search(&db, "отчет *.pdf", 0)?.0;
+    assert_eq!(all.len(), 3);
+    let file_hits = all.iter().filter(|hit| hit.kind == HitKind::File).count();
+    let archive_hits = all
+        .iter()
+        .filter(|hit| hit.kind == HitKind::ArchiveMember)
+        .count();
+    assert_eq!((file_hits, archive_hits), (2, 1));
+    // Exact filename match ranks disk file alongside archive member cleanly.
+    assert_eq!(all[0].kind, HitKind::File);
+    assert!(all[0].archive.ends_with("nested/Отчёт.pdf"));
+    let target = open_target(Path::new(&all[0].archive))?;
+    assert_eq!(target, nested.join("Отчёт.pdf"));
+
+    let files_only = search_scoped(
+        &db,
+        "отчет *.pdf",
+        &SearchScope {
+            source: Some(nested_id),
+            kind: SearchKind::Files,
+            ..Default::default()
+        },
+        0,
+    )?
+    .0;
+    assert_eq!(files_only.len(), 1);
+    assert_eq!(files_only[0].kind, HitKind::File);
+    assert_eq!(files_only[0].member, "Отчёт.pdf");
+
+    let archives_only = search_scoped(
+        &db,
+        "отчет *.pdf",
+        &SearchScope {
+            source: Some(nested_id),
+            kind: SearchKind::Archives,
+            ..Default::default()
+        },
+        0,
+    )?
+    .0;
+    assert_eq!(archives_only.len(), 1);
+    assert_eq!(archives_only[0].kind, HitKind::ArchiveMember);
+    assert_eq!(archives_only[0].member, "Архив/Отчёт.pdf");
+
+    // Archive files themselves are also searchable on disk.
+    let zip_file = search_scoped(
+        &db,
+        "bundle *.zip",
+        &SearchScope {
+            source: Some(nested_id),
+            kind: SearchKind::Files,
+            ..Default::default()
+        },
+        0,
+    )?
+    .0;
+    assert_eq!(zip_file.len(), 1);
+    assert_eq!(zip_file[0].kind, HitKind::File);
+
+    // Partial scan preserves regular files in unreadable subtrees while pruning deleted files.
+    fs::remove_file(nested.join("Отчёт.pdf"))?;
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0))?;
+    let denied = fs::read_dir(&blocked).is_err();
+    scan(&mut db, root_id, None, &heartbeat)?;
+    scan(&mut db, nested_id, None, &heartbeat)?;
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700))?;
+    let remaining_files = search_scoped(
+        &db,
+        "отчет *.pdf",
+        &SearchScope {
+            kind: SearchKind::Files,
+            ..Default::default()
+        },
+        0,
+    )?
+    .0;
+    if denied {
+        assert_eq!(remaining_files.len(), 1);
+        assert_eq!(remaining_files[0].state, PARTIAL);
+        assert!(remaining_files[0].archive.ends_with("Секретный отчёт.pdf"));
+    }
+    Ok(())
+}
+
+#[test]
+fn incremental_rescan_keeps_unchanged_prunes_deleted_and_rolls_back_broken_archive() -> Result<()> {
+    use archive_search::{SearchKind, SearchScope, search_scoped};
+
+    let temp = tempdir()?;
+    let root = temp.path().join("tree");
+    fs::create_dir_all(root.join("keep"))?;
+    fs::create_dir_all(root.join("drop"))?;
+    fs::write(root.join("keep/stable.txt"), b"ok")?;
+    fs::write(root.join("drop/vanish.txt"), b"bye")?;
+    let archive = root.join("pack.zip");
+    write_zip(&archive, &[("inside/original.txt", "v1")])?;
+    let gone_archive = root.join("drop/removed.zip");
+    write_zip(&gone_archive, &[("old/member.txt", "gone")])?;
+
+    let mut db = initialize(&temp.path().join("index.sqlite3"))?;
+    let id = add_source(&db, root.to_str().unwrap())?;
+    let heartbeat = temp.path().join("heartbeat");
+
+    // First scan uses the initial-scan fast path (no prior files).
+    scan(&mut db, id, None, &heartbeat)?;
+    assert_eq!(search(&db, "stable.txt", 0)?.0.len(), 1);
+    assert_eq!(search(&db, "vanish.txt", 0)?.0.len(), 1);
+    assert_eq!(search(&db, "original.txt", 0)?.0.len(), 1);
+    assert_eq!(search(&db, "member.txt", 0)?.0.len(), 1);
+
+    // Rescan exercises IdBitSet tracking, pruning, and streaming rollback on corrupt archive.
+    fs::remove_file(root.join("drop/vanish.txt"))?;
+    fs::remove_file(&gone_archive)?;
+    fs::write(root.join("keep/added.txt"), b"new")?;
+    fs::write(&archive, b"corrupted zip bytes")?;
+    scan(&mut db, id, None, &heartbeat)?;
+
+    let files = search_scoped(
+        &db,
+        "*.txt",
+        &SearchScope {
+            source: Some(id),
+            kind: SearchKind::Files,
+            ..Default::default()
+        },
+        0,
+    )?
+    .0;
+    let names: Vec<_> = files.iter().map(|h| h.member.as_str()).collect();
+    assert!(names.contains(&"keep/stable.txt"));
+    assert!(names.contains(&"keep/added.txt"));
+    assert!(!names.contains(&"drop/vanish.txt"));
+
+    // Removed archive is pruned, while corrupted archive keeps prior entries as PARTIAL.
+    assert!(search(&db, "member.txt", 0)?.0.is_empty());
+    let preserved = search(&db, "original.txt", 0)?.0;
+    assert_eq!(preserved.len(), 1);
+    assert_eq!(preserved[0].state, PARTIAL);
+    Ok(())
+}
