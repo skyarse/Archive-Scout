@@ -238,8 +238,8 @@ static LOCALE_INIT: Once = Once::new();
 fn init_utf8_locale() {
     LOCALE_INIT.call_once(|| unsafe {
         let current = libc::setlocale(libc::LC_CTYPE, ptr::null());
-        let ascii_only = current.is_null()
-            || matches!(CStr::from_ptr(current).to_bytes(), b"C" | b"POSIX");
+        let ascii_only =
+            current.is_null() || matches!(CStr::from_ptr(current).to_bytes(), b"C" | b"POSIX");
         if ascii_only && libc::setlocale(libc::LC_CTYPE, c"C.UTF-8".as_ptr()).is_null() {
             libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
         }
@@ -385,7 +385,10 @@ impl<'a> LibArchive<'a> {
             if rc == ARCHIVE_OK || rc == ARCHIVE_WARN {
                 Ok(())
             } else {
-                Err(anyhow::anyhow!("{}", raw_error(handle.0, "Ошибка libarchive")))
+                Err(anyhow::anyhow!(
+                    "{}",
+                    raw_error(handle.0, "Ошибка libarchive")
+                ))
             }
         };
 
@@ -441,7 +444,7 @@ impl<'a> LibArchive<'a> {
             check(archive_read_set_seek_callback(handle.0, seek_cb))?;
             check(archive_read_set_callback_data(handle.0, data_ptr))?;
         }
-        let archive = Self { handle, state };
+        let mut archive = Self { handle, state };
         let rc = unsafe { archive_read_open1(archive.handle.0) };
         if rc != ARCHIVE_OK && rc != ARCHIVE_WARN {
             return Err(archive.last_error("Не удалось открыть архив"));
