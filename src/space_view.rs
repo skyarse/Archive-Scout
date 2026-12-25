@@ -751,10 +751,7 @@ impl SpaceView {
                 ));
                 item.append(&button);
             } else if row.now.is_some()
-                && row
-                    .path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+                && let Some(format) = archive_search::detect_archive(&row.path)
             {
                 let link = horizontal(6);
                 link.append(&label);
@@ -762,7 +759,8 @@ impl SpaceView {
                 let open = gtk::Button::builder().child(&link).hexpand(true).build();
                 open.add_css_class("flat");
                 open.add_css_class("name-action");
-                open.set_tooltip_text(Some("Посмотреть содержимое ZIP"));
+                let tip = format!("Посмотреть содержимое {}", format.label());
+                open.set_tooltip_text(Some(&tip));
                 let path = source.path.join(&row.path);
                 open.connect_clicked(glib::clone!(
                     #[weak(rename_to = ui)]

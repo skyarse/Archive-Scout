@@ -26,7 +26,7 @@ jobs:
       - name: Install GTK 4 development libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-4-dev
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libarchive-dev
       - name: Build and test the release binary
         run: |
           rustup toolchain install stable --profile minimal
@@ -63,6 +63,8 @@ jobs:
               flatpak --user info --show-ref "$app" | grep -Fx "app/$app/x86_64/$ARCHIVE_SEARCH_CHANNEL"
               installed=$(flatpak --user info --show-location "$app")
               cmp "$installed/files/bin/archive-search" /project/target/release/archive-search
+              runtime=$(flatpak --user info --show-location org.gnome.Platform//50)
+              test -s "$runtime/files/lib/x86_64-linux-gnu/libarchive.so.13"
               test -s "$installed/files/share/licenses/$app/LICENSE"
               desktop="$installed/export/share/applications/$app.desktop"
               desktop-file-validate "$desktop"
@@ -100,18 +102,24 @@ jobs:
             xwininfo -root -tree | grep -F "Archive Scout"
           ' _ "$image"
           python3 - <<'PYTEST'
-          import os, pathlib, sqlite3, subprocess, zipfile
+          import io, os, pathlib, sqlite3, subprocess, tarfile, zipfile
           root = pathlib.Path.cwd()
           source = root / "source"
           source.mkdir()
           with zipfile.ZipFile(source / "sample.zip", "w") as archive:
               archive.writestr("Папка/Отчёт.pdf", "sample")
+          with tarfile.open(source / "sample.tar.gz", "w:gz") as archive:
+              data = b"tar sample"
+              info = tarfile.TarInfo("Архив/План.txt")
+              info.size = len(data)
+              archive.addfile(info, io.BytesIO(data))
           db = root / "data/io.github.skyarse.ArchiveSearch/index.sqlite3"
           with sqlite3.connect(db) as con:
               sid = con.execute("INSERT INTO sources(path) VALUES (?)", (str(source),)).lastrowid
           subprocess.run(["squashfs-root/AppRun", "--scan", str(db), str(sid), str(root / "heartbeat")], check=True)
           with sqlite3.connect(db) as con:
-              assert con.execute("SELECT path FROM entries").fetchall() == [("Папка/Отчёт.pdf",)]
+              rows = sorted(r[0] for r in con.execute("SELECT path FROM entries").fetchall())
+              assert rows == ["Архив/План.txt", "Папка/Отчёт.pdf"], rows
           PYTEST
       - name: Select a source with the KDE file picker
         run: |

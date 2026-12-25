@@ -354,7 +354,7 @@ fn archive_reports_distinguish_errors_from_exclusions_and_are_replaced() -> Resu
     scan(&mut db, id, None, &beat)?;
     let body = report::read(&db, id)?.unwrap();
     assert!(body.contains("Ошибок: 1") && body.contains("bad.zip"));
-    assert!(body.contains("ZIP: 2") && body.contains("Нет доступа: 0"));
+    assert!(body.contains("Архивов: 2") && body.contains("Нет доступа: 0"));
     assert_eq!(search(&db, "file.txt", 0)?.0.len(), 1);
     report::set_exclusions(&db, id, "hidden")?;
     assert!(report::set_exclusions(&db, id, "../files").is_err());

@@ -470,7 +470,7 @@ impl App {
     fn browse_archive(&self, path: &Path) {
         let Some(path_text) = path.to_str() else {
             self.failure(
-                "Не удалось открыть ZIP",
+                "Не удалось открыть архив",
                 "Путь архива не представлен в UTF-8",
             );
             return;
@@ -759,7 +759,7 @@ impl App {
         let (title, detail) = if !has_sources {
             (
                 "Добавьте папку или диск",
-                "На этой вкладке можно искать обычные файлы и содержимое ZIP без распаковки. Вкладка «Место на диске» покажет размеры папок и изменения между проверками.",
+                "На этой вкладке можно искать обычные файлы и содержимое архивов (ZIP, 7z, RAR, TAR) без распаковки. Вкладка «Место на диске» покажет размеры папок и изменения между проверками.",
             )
         } else if let Some(error) = error.as_deref() {
             ("Не удалось выполнить поиск", error)
@@ -779,7 +779,7 @@ impl App {
             ("Ищем файлы и архивы…", "")
         } else if browsing && query.trim().is_empty() {
             (
-                "В индексе нет файлов этого ZIP",
+                "В индексе нет файлов этого архива",
                 "Обновите индекс и проверьте состояние источника.",
             )
         } else {
@@ -810,12 +810,10 @@ impl App {
             && !self.action_running.get();
         let ready = hit.as_ref().is_some_and(|hit| hit.state != OFFLINE) && settled;
         let is_file = hit.as_ref().is_some_and(Hit::is_file);
-        let is_zip_file = hit.as_ref().is_some_and(|hit| {
-            hit.is_file()
-                && Path::new(&hit.archive)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
-        });
+        let archive_format = hit
+            .as_ref()
+            .filter(|hit| hit.is_file())
+            .and_then(|hit| archive_search::detect_archive(Path::new(&hit.archive)));
         self.reveal.set_label(if is_file {
             "Показать файл в Dolphin"
         } else {
@@ -823,8 +821,9 @@ impl App {
         });
         self.reveal.set_sensitive(ready);
         self.open.set_sensitive(ready);
-        if is_zip_file {
-            self.extract.set_label("Содержимое ZIP");
+        if let Some(format) = archive_format {
+            let label = format!("Содержимое {}", format.label());
+            self.extract.set_label(&label);
             self.extract.set_visible(true);
             self.extract.set_sensitive(settled);
         } else {
@@ -1241,16 +1240,19 @@ fn result_column(view: &gtk::ColumnView, title: &str, file: bool) {
                     .unwrap_or_default(),
             );
             let sub = if is_file {
-                "На диске"
+                "На диске".to_owned()
             } else {
                 let parent = path.parent().and_then(|v| v.to_str()).unwrap_or_default();
                 if parent.is_empty() {
-                    "В корне ZIP"
+                    match archive_search::detect_archive(Path::new(&hit.archive)) {
+                        Some(format) => format!("В корне {}", format.label()),
+                        None => "В корне архива".to_owned(),
+                    }
                 } else {
-                    parent
+                    parent.to_owned()
                 }
             };
-            location.set_text(sub);
+            location.set_text(&sub);
             cell.set_tooltip_text(Some(&path.display().to_string()));
         } else {
             let disk_path = Path::new(&hit.archive);
@@ -1875,7 +1877,7 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
         alert(
             app.parent(),
             "Не удалось перенести одну из старых баз",
-            &format!("Исходный файл сохранён. Поиск ZIP доступен.\n{detail}"),
+            &format!("Исходный файл сохранён. Поиск по архивам доступен.\n{detail}"),
         );
     }
     let state = Rc::clone(&app);

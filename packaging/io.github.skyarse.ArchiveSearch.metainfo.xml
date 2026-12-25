@@ -4,14 +4,14 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-only</project_license>
   <name>Archive Scout</name>
-  <summary>Find files on disks and in ZIP archives, and track disk usage</summary>
-  <summary xml:lang="ru">Поиск файлов на дисках и в ZIP, анализ занятого места</summary>
+  <summary>Find files on disks and in archives, and track disk usage</summary>
+  <summary xml:lang="ru">Поиск файлов на дисках и в архивах, анализ занятого места</summary>
   <developer id="io.github.skyarse">
     <name>skyarse</name>
   </developer>
   <description>
-    <p>Search regular files and ZIP archive contents together on local disks and mounted network shares. Compare disk snapshots to see which files and folders grew. Saved results remain available when a disk is offline.</p>
-    <p xml:lang="ru">Ищите обычные файлы и содержимое ZIP-архивов в одном поиске на локальных дисках и в смонтированных сетевых папках. Сравнивайте снимки диска, чтобы найти выросшие папки и файлы. Сохранённые результаты доступны и при отключённом диске.</p>
+    <p>Search regular files and ZIP, 7z, RAR, and TAR archive contents together on local disks and mounted network shares. Compare disk snapshots to see which files and folders grew. Saved results remain available when a disk is offline.</p>
+    <p xml:lang="ru">Ищите обычные файлы и содержимое архивов (ZIP, 7z, RAR, TAR) в одном поиске на локальных дисках и в смонтированных сетевых папках. Сравнивайте снимки диска, чтобы найти выросшие папки и файлы. Сохранённые результаты доступны и при отключённом диске.</p>
   </description>
   <launchable type="desktop-id">io.github.skyarse.ArchiveSearch.desktop</launchable>
   <url type="homepage">https://github.com/skyarse/Archive-Scout</url>

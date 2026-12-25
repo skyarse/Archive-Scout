@@ -1,21 +1,22 @@
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
-use zip::ZipArchive;
 
+pub mod archive;
 pub mod catalog;
 pub mod disk;
 pub mod query;
 pub mod report;
 pub mod snapshots;
 
+pub use archive::{ArchiveFormat, detect_archive, is_archive};
 use query::fold;
 pub use query::{SearchKind, SearchScope, search_scoped};
 
@@ -417,7 +418,7 @@ impl Heartbeat {
                 fs::write(
                     &self.path,
                     format!(
-                        "Проверено файлов: {} · Папок: {} · ZIP: {}",
+                        "Проверено файлов: {} · Папок: {} · Архивов: {}",
                         stats.files, stats.directories, stats.archives
                     ),
                 )?;
@@ -434,57 +435,12 @@ impl Heartbeat {
     }
 }
 
-// A large ZIP can spend the entire watchdog interval reading its central directory.
-struct ArchiveReader<'a> {
-    file: &'a File,
-    heartbeat: &'a Heartbeat,
-}
-
-impl Read for ArchiveReader<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.file.read(buf)?;
-        self.heartbeat.pulse()?;
-        Ok(n)
-    }
-}
-
-impl Seek for ArchiveReader<'_> {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        self.file.seek(pos)
-    }
-}
-
-fn read_entries(
-    path: &Path,
-    heartbeat: &Heartbeat,
-) -> Result<(String, Vec<(usize, String, String)>)> {
-    let file = File::open(path)?;
-    let before = fingerprint(&file.metadata()?);
-    let archive = ZipArchive::new(ArchiveReader {
-        file: &file,
-        heartbeat,
-    })?;
-    let mut entries = Vec::with_capacity(archive.len());
-    for (ordinal, name) in archive.file_names().enumerate() {
-        let name = name?;
-        heartbeat.pulse()?;
-        if !name.ends_with(['/', '\\']) {
-            let name = name.replace('\\', "/");
-            entries.push((ordinal, name.clone(), fold(&name)));
-        }
-    }
-    ensure!(
-        before == fingerprint(&file.metadata()?) && before == fingerprint(&fs::metadata(path)?),
-        "Архив изменился во время чтения"
-    );
-    Ok((before, entries))
-}
-
 fn index_archive(
     db: &mut Connection,
     source: i64,
     logical: &Path,
     physical: &Path,
+    format: ArchiveFormat,
     heartbeat: &Heartbeat,
 ) -> Result<()> {
     let path = text_path(logical)?;
@@ -502,7 +458,7 @@ fn index_archive(
         }
     }
 
-    let (stamp, entries) = match read_entries(physical, heartbeat) {
+    let (stamp, entries) = match archive::read_entries(physical, format, heartbeat) {
         Ok(index) => index,
         Err(error) => {
             let message = format!("Архив недоступен для чтения: {error}");
@@ -697,17 +653,14 @@ fn scan_source(
                         }
                     }
                 }
-                if !file
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
-                {
+                let Some(format) = detect_archive(&file) else {
                     continue;
-                }
+                };
                 stats.archives += 1;
                 if let Some(text) = name.to_str() {
                     seen.insert(text.to_owned());
                 }
-                if let Err(error) = index_archive(db, source, &name, &file, &progress) {
+                if let Err(error) = index_archive(db, source, &name, &file, format, &progress) {
                     stats.problem(&name, &error);
                 }
             }
@@ -803,36 +756,9 @@ pub fn extract(
     prefix: Option<&Path>,
     destination: &Path,
 ) -> Result<()> {
-    let (_, archive) = resolve(archive, prefix)?;
-    let file = File::open(&archive)?;
-    ensure!(
-        fingerprint(&file.metadata()?) == stamp,
-        "Архив изменился. Обновите индекс"
-    );
-    let mut zip = ZipArchive::new(&file)?;
-    let entry = match zip.by_index(ordinal) {
-        Ok(entry) => entry,
-        Err(zip::result::ZipError::UnsupportedArchive(message)) => {
-            bail!("Файл защищён паролем или использует неподдерживаемое сжатие: {message}")
-        }
-        Err(error) => return Err(error.into()),
-    };
-    ensure!(
-        entry.name()?.replace('\\', "/") == member && !entry.is_dir() && !entry.is_symlink(),
-        "Выбранный элемент не является обычным файлом"
-    );
-    let size = entry.size();
-    let mut output =
-        tempfile::NamedTempFile::new_in(destination.parent().context("Нет папки назначения")?)?;
-    let copied = io::copy(&mut entry.take(size.saturating_add(1)), &mut output)?;
-    ensure!(copied == size, "Размер извлечённого файла не совпадает");
-    ensure!(
-        fingerprint(&file.metadata()?) == stamp && fingerprint(&fs::metadata(archive)?) == stamp,
-        "Архив изменился во время извлечения"
-    );
-    output.flush()?;
-    output.persist_noclobber(destination)?;
-    Ok(())
+    let format = detect_archive(archive).context("Неподдерживаемый формат архива")?;
+    let (_, physical) = resolve(archive, prefix)?;
+    archive::extract_member(&physical, format, ordinal, member, stamp, destination)
 }
 
 #[cfg(test)]
@@ -849,7 +775,7 @@ mod tests {
         let heartbeat = Heartbeat::new(&temp.path().join("heartbeat"));
         heartbeat.tick.set(Instant::now() - Duration::from_secs(3));
         let file = File::open(path)?;
-        let archive = ZipArchive::new(ArchiveReader {
+        let archive = zip::ZipArchive::new(archive::ArchiveReader {
             file: &file,
             heartbeat: &heartbeat,
         })?;

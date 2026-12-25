@@ -643,10 +643,7 @@ impl Walk<'_> {
                 }
                 mode if mode == libc::S_IFREG as u16 => {
                     self.report.stats.files += 1;
-                    if child
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
-                    {
+                    if crate::is_archive(&child) {
                         self.report.stats.archives += 1;
                     }
                     let linked = info.stx_nlink > 1;
