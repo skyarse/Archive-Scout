@@ -7,7 +7,7 @@ platform=org.gnome.Platform
 runtime_version=50
 channel=${ARCHIVE_SEARCH_CHANNEL:-dev}
 builder=${FLATPAK:-flatpak}
-output=${1:-"$project_dir/Archive-Scout-0.1.0-x86_64.flatpak"}
+output=${1:-"$project_dir/Archive-Scout-0.1.1-x86_64.flatpak"}
 binary=${ARCHIVE_SEARCH_BIN:-"$project_dir/target/release/archive-search"}
 build=$(mktemp -d)
 trap 'rm -rf "$build"' EXIT HUP INT TERM

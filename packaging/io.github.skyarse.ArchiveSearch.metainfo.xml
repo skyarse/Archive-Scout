@@ -18,6 +18,7 @@
   <url type="bugtracker">https://github.com/skyarse/Archive-Scout/issues</url>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.1.1" date="2026-12-23"/>
     <release version="0.1.0" date="2026-11-23"/>
   </releases>
 </component>
