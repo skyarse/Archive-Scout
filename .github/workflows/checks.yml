@@ -67,6 +67,6 @@ jobs:
     permissions:
       contents: read
       security-events: write
-    uses: skyarse/ci-workflows/.github/workflows/trivy.yml@8556163f9c60ba7bc1d95d52669c7b866724cf89
+    uses: skyarse/ci-workflows/.github/workflows/trivy.yml@86c961aa96e76f0436680523042809db98ce19da
     with:
       upload-sarif: ${{ github.event_name != 'pull_request' }}
