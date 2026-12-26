@@ -1,9 +1,11 @@
-use crate::{Hit, HitKind, PAGE_SIZE};
+use crate::{Hit, HitKind, PAGE_SIZE, display_path, path_key, read_path};
 use anyhow::{Result, ensure};
 use rusqlite::functions::FunctionFlags;
-use rusqlite::types::Value;
+use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
-use std::path::Path;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use unicode_casefold::UnicodeCaseFold;
 use unicode_normalization::UnicodeNormalization;
 
@@ -28,7 +30,7 @@ pub enum SearchKind {
 #[derive(Default, Clone)]
 pub struct SearchScope {
     pub source: Option<i64>,
-    pub archive: Option<String>,
+    pub archive: Option<PathBuf>,
     pub kind: SearchKind,
 }
 
@@ -79,7 +81,10 @@ pub fn search_scoped(
         "scout_fold",
         1,
         FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| Ok(fold(&ctx.get::<String>(0)?)),
+        |ctx| match ctx.get_raw(0) {
+            ValueRef::Blob(bytes) => Ok(fold(&display_path(Path::new(OsStr::from_bytes(bytes))))),
+            _ => Ok(fold(&ctx.get::<String>(0)?)),
+        },
     )?;
     let words = query.words.join(" ");
     let first = query.words.first().cloned().unwrap_or_default();
@@ -124,20 +129,20 @@ pub fn search_scoped(
         if let Some(archive) = &scope.archive {
             // The snapshot shows the selected alias, while ZIPs use resolved paths.
             // Look up the last scanned root so browsing works offline too.
-            let roots: Option<(String, String)> = db
+            let roots: Option<(String, PathBuf)> = db
                 .query_row(
                     "SELECT path, root FROM sources JOIN last_scan ON source=id WHERE id=?",
                     [scope.source],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, read_path(row, 1)?)),
                 )
                 .optional()?;
             let path = roots
                 .and_then(|(alias, root)| {
-                    let relative = Path::new(archive).strip_prefix(alias).ok()?;
-                    Some(Path::new(&root).join(relative).to_str()?.to_owned())
+                    let relative = archive.strip_prefix(alias).ok()?;
+                    Some(root.join(relative))
                 })
                 .unwrap_or_else(|| archive.clone());
-            filters.push(format!("a.path={}", bind(path.into())));
+            filters.push(format!("a.path={}", bind(path_key(&path).into())));
         }
         for word in &query.words {
             let needle = bind(word.clone().into());
@@ -268,7 +273,7 @@ pub fn search_scoped(
             };
             Ok(Hit {
                 kind,
-                archive: row.get(1)?,
+                archive: read_path(row, 1)?,
                 member: row.get(2)?,
                 ordinal: row.get(3)?,
                 stamp: row.get(4)?,
