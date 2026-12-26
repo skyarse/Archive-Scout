@@ -84,6 +84,8 @@ pub struct Stats {
     pub archives: u64,
     pub denied: u64,
     pub errors: u64,
+    pub legacy: u64,
+    pub legacy_log: String,
     pub excluded: u64,
     pub mounts: u64,
     pub elapsed: Duration,
@@ -109,10 +111,25 @@ impl Stats {
         }
         if self.denied + self.errors <= LOG_LIMIT {
             if denied {
-                let _ = writeln!(self.log, "Нет доступа  ·  {}", path.display());
+                let _ = writeln!(self.log, "Нет доступа  ·  {}", crate::display_path(path));
             } else {
-                let _ = writeln!(self.log, "Ошибка  ·  {}  —  {error:#}", path.display());
+                let _ = writeln!(
+                    self.log,
+                    "Ошибка  ·  {}  —  {error:#}",
+                    crate::display_path(path)
+                );
             }
+        }
+    }
+
+    pub fn legacy_path(&mut self, path: &Path) {
+        self.legacy += 1;
+        if self.legacy <= LOG_LIMIT {
+            let _ = writeln!(
+                self.legacy_log,
+                "Путь не в UTF-8  ·  {}  ·  {path:?}",
+                crate::display_path(path)
+            );
         }
     }
 
@@ -122,7 +139,7 @@ impl Stats {
             let _ = writeln!(
                 self.separate,
                 "Отдельная точка монтирования  ·  {}",
-                path.display()
+                crate::display_path(path)
             );
         }
     }
@@ -130,7 +147,7 @@ impl Stats {
     pub fn exclude(&mut self, path: &Path) {
         self.excluded += 1;
         if self.excluded <= LOG_LIMIT {
-            let _ = writeln!(self.ignored, "Исключено  ·  {}", path.display());
+            let _ = writeln!(self.ignored, "Исключено  ·  {}", crate::display_path(path));
         }
     }
 
@@ -158,10 +175,18 @@ impl Stats {
         if self.denied + self.errors > 0 {
             text.push_str("\nЧасть данных недоступна. Результаты могут быть неполными.\n");
         }
+        if self.legacy > 0 {
+            let _ = writeln!(
+                text,
+                "Файлов с путём не в UTF-8: {}. Они добавлены в поиск.\nИмена показаны в Windows-1251, где возможно. Исходные имена на диске не изменены.",
+                self.legacy
+            );
+        }
         for (total, entries) in [
             (self.denied + self.errors, &self.log),
             (self.mounts, &self.separate),
             (self.excluded, &self.ignored),
+            (self.legacy, &self.legacy_log),
         ] {
             if !entries.is_empty() {
                 text.push('\n');

@@ -44,10 +44,7 @@ fn searches_sources_updates_changes_and_retains_offline_results() -> Result<()> 
     scan(&mut db, local_id, None, &heartbeat)?;
     scan(&mut db, remote_id, None, &heartbeat)?;
     assert_eq!(search(&db, "отчёт", 0)?.0.len(), 2);
-    assert_eq!(
-        search(&db, "папка\\ОТЧЁТ", 0)?.0[0].archive,
-        first.to_str().unwrap()
-    );
+    assert_eq!(search(&db, "папка\\ОТЧЁТ", 0)?.0[0].archive, first);
     assert_eq!(search(&db, "%", 0)?.0.len(), 1);
 
     let hit = search(&db, "финансы", 0)?.0.remove(0);
@@ -235,7 +232,7 @@ fn ranks_names_and_combines_words_extensions_and_scopes() -> Result<()> {
     assert_eq!(search(&db, "*.pDf 2025 счетА", 0)?.0.len(), 3);
     let archive = SearchScope {
         source: Some(sid),
-        archive: Some(first.to_str().unwrap().into()),
+        archive: Some(first.clone()),
         ..Default::default()
     };
     assert_eq!(search_scoped(&db, "", &archive, 0)?.0.len(), 5);
@@ -329,7 +326,7 @@ fn alias_root_works_for_both_views_even_when_disconnected() -> Result<()> {
     scan(&mut db, id, None, &temp.path().join("hb"))?;
     let scope = SearchScope {
         source: Some(id),
-        archive: Some(link.join("one.zip").to_str().unwrap().into()),
+        archive: Some(link.join("one.zip")),
         ..Default::default()
     };
     let (hits, _) = search_scoped(&db, "", &scope, 0)?;
@@ -558,5 +555,115 @@ fn incremental_rescan_keeps_unchanged_prunes_deleted_and_rolls_back_broken_archi
     let preserved = search(&db, "original.txt", 0)?.0;
     assert_eq!(preserved.len(), 1);
     assert_eq!(preserved[0].state, PARTIAL);
+    Ok(())
+}
+
+#[test]
+fn legacy_paths_keep_their_identity_across_search_and_rescan() -> Result<()> {
+    use archive_search::{open_target, report, sources};
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let temp = tempdir()?;
+    let root = temp.path().join("Документы");
+    fs::create_dir(&root)?;
+    let normal = root.join("отчёт.txt");
+    let legacy = root.join(OsStr::from_bytes(b"\xee\xf2\xf7\xb8\xf2.txt"));
+    let nested = root
+        .join(OsStr::from_bytes(b"\xef\xeb\xe0\xed"))
+        .join("смета.txt");
+    let unknown = root.join(OsStr::from_bytes(b"\x98.bin"));
+    fs::write(&normal, b"UTF-8")?;
+    let index = temp.path().join("index.sqlite3");
+    let heartbeat = temp.path().join("heartbeat");
+    let mut db = initialize(&index)?;
+    let id = add_source(&db, root.to_str().unwrap())?;
+    scan(&mut db, id, None, &heartbeat)?;
+
+    fs::write(&legacy, b"Windows-1251")?;
+    fs::create_dir(nested.parent().unwrap())?;
+    fs::write(&nested, b"nested")?;
+    fs::write(&unknown, b"raw")?;
+    scan(&mut db, id, None, &heartbeat)?;
+    drop(db);
+    let mut db = initialize(&index)?;
+    scan(&mut db, id, None, &heartbeat)?;
+    let hits = search(&db, "отчет *.txt", 0)?.0;
+    assert_eq!(hits.len(), 2);
+    for (path, expected) in [(&normal, "UTF-8"), (&legacy, "Windows-1251")] {
+        let hit = hits.iter().find(|h| h.archive == *path).unwrap();
+        assert_eq!(hit.member, "отчёт.txt");
+        assert_eq!(fs::read_to_string(open_target(&hit.archive)?)?, expected);
+    }
+    assert_eq!(search(&db, "план смета", 0)?.0[0].archive, nested);
+    let escaped = archive_search::display_path(unknown.file_name().unwrap().as_ref());
+    assert_eq!(escaped, "%98.bin");
+    assert_eq!(search(&db, &escaped, 0)?.0[0].archive, unknown);
+    let report = report::read(&db, id)?.unwrap();
+    assert!(report.contains("Файлов: 4"));
+    assert!(report.contains("Ошибок: 0"));
+    assert!(report.contains("не в UTF-8: 3"));
+    assert!(report.contains("Документы/план/смета.txt"));
+    assert_eq!(sources(&db)?[0].state, ONLINE);
+
+    fs::remove_file(legacy)?;
+    fs::remove_file(nested)?;
+    fs::remove_file(unknown)?;
+    scan(&mut db, id, None, &heartbeat)?;
+    let hits = search(&db, "отчет", 0)?.0;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].archive, normal);
+    assert!(!report::read(&db, id)?.unwrap().contains("не в UTF-8"));
+    Ok(())
+}
+
+#[test]
+fn legacy_zip_can_be_browsed_and_extracted_independently() -> Result<()> {
+    use archive_search::{SearchKind, SearchScope, report, search_scoped, sources};
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let temp = tempdir()?;
+    let root = temp.path().join("Архивы");
+    fs::create_dir(&root)?;
+    let normal = root.join("отчёт.ZIP");
+    let legacy = root.join(OsStr::from_bytes(b"\xee\xf2\xf7\xb8\xf2.ZIP"));
+    write_zip(&normal, &[("inner.txt", "UTF-8")])?;
+    write_zip(&legacy, &[("inner.txt", "Windows-1251")])?;
+    let mut db = initialize(&temp.path().join("index.sqlite3"))?;
+    let id = add_source(&db, root.to_str().unwrap())?;
+    let heartbeat = temp.path().join("heartbeat");
+    scan(&mut db, id, None, &heartbeat)?;
+    scan(&mut db, id, None, &heartbeat)?;
+    let mut scope = SearchScope {
+        source: Some(id),
+        kind: SearchKind::Archives,
+        archive: None,
+    };
+    assert_eq!(search_scoped(&db, "отчет *.txt", &scope, 0)?.0.len(), 2);
+    scope.archive = Some(legacy.clone());
+    let hits = search_scoped(&db, "", &scope, 0)?.0;
+    assert_eq!(hits.len(), 1);
+    let hit = &hits[0];
+    assert_eq!(hit.archive, legacy);
+    let output = temp.path().join("extracted.txt");
+    extract(
+        &hit.archive,
+        hit.ordinal,
+        &hit.member,
+        &hit.stamp,
+        None,
+        &output,
+    )?;
+    assert_eq!(fs::read_to_string(output)?, "Windows-1251");
+
+    fs::write(&legacy, b"broken zip")?;
+    scan(&mut db, id, None, &heartbeat)?;
+    assert_eq!(sources(&db)?[0].state, PARTIAL);
+    assert!(report::read(&db, id)?.unwrap().contains("Ошибок: 1"));
+    fs::remove_file(legacy)?;
+    scan(&mut db, id, None, &heartbeat)?;
+    assert!(search_scoped(&db, "", &scope, 0)?.0.is_empty());
+    assert_eq!(search(&db, "inner", 0)?.0[0].archive, normal);
     Ok(())
 }

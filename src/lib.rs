@@ -1,10 +1,13 @@
 use anyhow::{Context, Result, ensure};
+use rusqlite::types::{ToSqlOutput, ValueRef};
 use rusqlite::{Connection, OptionalExtension, params};
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata};
 use std::io;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -71,7 +74,7 @@ pub enum HitKind {
 pub struct Hit {
     pub kind: HitKind,
     pub source_path: String,
-    pub archive: String,
+    pub archive: PathBuf,
     pub member: String,
     pub ordinal: usize,
     pub stamp: String,
@@ -96,6 +99,56 @@ pub fn open_target(path: &Path) -> Result<PathBuf> {
 
 pub fn text_path(path: &Path) -> Result<&str> {
     path.to_str().context("Путь не в UTF-8")
+}
+
+// Keep existing UTF-8 keys as SQLite TEXT. Only non-UTF-8 paths need a BLOB.
+// A display name must never be used as the key or passed to the filesystem.
+fn path_key(path: &Path) -> ValueRef<'_> {
+    match path.to_str() {
+        Some(text) => ValueRef::Text(text.as_bytes()),
+        None => ValueRef::Blob(path.as_os_str().as_bytes()),
+    }
+}
+
+fn path_param(path: &Path) -> ToSqlOutput<'_> {
+    ToSqlOutput::Borrowed(path_key(path))
+}
+
+fn read_path(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<PathBuf> {
+    match row.get_ref(column)? {
+        ValueRef::Blob(bytes) => Ok(OsString::from_vec(bytes.to_vec()).into()),
+        _ => row.get::<_, String>(column).map(PathBuf::from),
+    }
+}
+
+/// Windows-1251 is a display and search hint for legacy Russian filenames.
+/// Decode each component independently so valid UTF-8 parents remain intact.
+pub fn display_path(path: &Path) -> Cow<'_, str> {
+    if let Some(text) = path.to_str() {
+        return Cow::Borrowed(text);
+    }
+    let mut display = String::new();
+    for (i, part) in path
+        .as_os_str()
+        .as_bytes()
+        .split(|&b| b == b'/')
+        .enumerate()
+    {
+        if i != 0 {
+            display.push('/');
+        }
+        if let Ok(text) = std::str::from_utf8(part) {
+            display.push_str(text);
+        } else if let Ok((converted, consumed)) = gtk::glib::convert(part, "UTF-8", "WINDOWS-1251")
+            && consumed == part.len()
+            && let Ok(text) = std::str::from_utf8(&converted)
+        {
+            display.push_str(text);
+        } else {
+            display.push_str(&gtk::glib::Uri::escape_bytes(part, None));
+        }
+    }
+    Cow::Owned(display)
 }
 
 pub fn filesystem_root() -> Option<PathBuf> {
@@ -493,7 +546,7 @@ fn index_archive(
     previous: Option<&(i64, String, String)>,
     heartbeat: &Heartbeat,
 ) -> Result<()> {
-    let path = text_path(logical)?;
+    let path = path_param(logical);
     let current = fingerprint(&fs::symlink_metadata(physical)?);
     if let Some((_, stamp, error)) = previous
         && *stamp == current
@@ -557,7 +610,7 @@ pub fn scan(
 fn flush_files(
     db: &mut Connection,
     source: i64,
-    pending: &mut Vec<(String, String, String)>,
+    pending: &mut Vec<(PathBuf, String, String)>,
     mut seen: Option<&mut IdBitSet>,
 ) -> Result<()> {
     if pending.is_empty() {
@@ -571,8 +624,10 @@ fn flush_files(
              RETURNING id",
         )?;
         for (path, rel_path, folded) in pending.drain(..) {
-            let id: i64 =
-                insert.query_row(params![source, path, rel_path, folded], |row| row.get(0))?;
+            let id: i64 = insert.query_row(
+                params![source, path_param(&path), rel_path, folded],
+                |row| row.get(0),
+            )?;
             seen.insert(id);
         }
     } else {
@@ -581,7 +636,7 @@ fn flush_files(
              ON CONFLICT(source, path) DO UPDATE SET rel_path=excluded.rel_path, folded=excluded.folded",
         )?;
         for (path, rel_path, folded) in pending.drain(..) {
-            insert.execute(params![source, path, rel_path, folded])?;
+            insert.execute(params![source, path_param(&path), rel_path, folded])?;
         }
     }
     transaction.commit()?;
@@ -591,12 +646,14 @@ fn flush_files(
 fn lookup_file(
     db: &Connection,
     source: i64,
-    path: &str,
+    path: &Path,
 ) -> rusqlite::Result<Option<(i64, String)>> {
     let mut query =
         db.prepare_cached("SELECT id, rel_path FROM files WHERE source=? AND path=?")?;
     query
-        .query_row(params![source, path], |row| Ok((row.get(0)?, row.get(1)?)))
+        .query_row(params![source, path_param(path)], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
         .optional()
 }
 
@@ -653,12 +710,12 @@ fn scan_source(
         .collect();
     let mut stack = vec![(logical.clone(), physical.clone())];
     let mut gaps = HashSet::new();
-    let mut known_archives: HashMap<String, (i64, String, String)> = {
+    let mut known_archives: HashMap<PathBuf, (i64, String, String)> = {
         let mut query = db.prepare("SELECT path, id, stamp, error FROM archives WHERE source=?")?;
         query
             .query_map([source], |row| {
                 Ok((
-                    row.get::<_, String>(0)?,
+                    read_path(row, 0)?,
                     (
                         row.get::<_, i64>(1)?,
                         row.get::<_, String>(2)?,
@@ -674,7 +731,7 @@ fn scan_source(
         |row| row.get(0),
     )?;
     let mut seen_files = IdBitSet::default();
-    let mut pending_files: Vec<(String, String, String)> = Vec::new();
+    let mut pending_files = Vec::new();
     let started = Instant::now();
     let mut stats = report::Stats::default();
     let rules = report::Rules::parse(Path::new(&path), &report::exclusions(db, source)?)?;
@@ -729,36 +786,35 @@ fn scan_source(
                     stack.push((logical_buf.clone(), physical_buf.clone()));
                 } else if kind.is_file() {
                     stats.files += 1;
-                    let text = logical_buf.to_str();
-                    if let (Some(text), Some(rel_text)) = (text, relative.to_str()) {
-                        let unchanged = if had_files {
-                            match lookup_file(db, source, text)? {
-                                Some((id, old_rel)) if old_rel == rel_text => {
-                                    seen_files.insert(id);
-                                    true
-                                }
-                                _ => false,
-                            }
-                        } else {
-                            false
-                        };
-                        if !unchanged {
-                            pending_files.push((text.to_owned(), rel_text.to_owned(), fold(text)));
-                            if pending_files.len() >= 4096 {
-                                flush_files(
-                                    db,
-                                    source,
-                                    &mut pending_files,
-                                    had_files.then_some(&mut seen_files),
-                                )?;
-                            }
+                    let rel_text = display_path(relative);
+                    if logical_buf.to_str().is_none() {
+                        stats.legacy_path(&logical_buf);
+                    }
+                    if had_files
+                        && let Some((id, old_rel)) = lookup_file(db, source, &logical_buf)?
+                        && old_rel == rel_text
+                    {
+                        seen_files.insert(id);
+                    } else {
+                        pending_files.push((
+                            logical_buf.clone(),
+                            rel_text.into_owned(),
+                            fold(&display_path(&logical_buf)),
+                        ));
+                        if pending_files.len() >= 4096 {
+                            flush_files(
+                                db,
+                                source,
+                                &mut pending_files,
+                                had_files.then_some(&mut seen_files),
+                            )?;
                         }
                     }
                     let Some(format) = detect_archive(&physical_buf) else {
                         return Ok(());
                     };
                     stats.archives += 1;
-                    let previous = text.and_then(|t| known_archives.remove(t));
+                    let previous = known_archives.remove(&logical_buf);
                     if let Err(error) = index_archive(
                         db,
                         source,
@@ -805,11 +861,7 @@ fn scan_source(
             let mut delete = transaction.prepare("DELETE FROM archives WHERE id=?")?;
             for (path, (id, _, _)) in known_archives {
                 progress.update(Some(&stats))?;
-                if gaps.is_empty()
-                    || !Path::new(&path)
-                        .ancestors()
-                        .any(|parent| gaps.contains(parent))
-                {
+                if gaps.is_empty() || !path.ancestors().any(|parent| gaps.contains(parent)) {
                     delete.execute([id])?;
                 }
             }
@@ -827,11 +879,8 @@ fn scan_source(
                         continue;
                     }
                     if !gaps.is_empty() {
-                        let path: String = row.get(1)?;
-                        if Path::new(&path)
-                            .ancestors()
-                            .any(|parent| gaps.contains(parent))
-                        {
+                        let path = read_path(row, 1)?;
+                        if path.ancestors().any(|parent| gaps.contains(parent)) {
                             continue;
                         }
                     }
@@ -858,7 +907,7 @@ fn scan_source(
         transaction.execute(
             "INSERT INTO last_scan(source,root,updated) VALUES (?,?,unixepoch())
          ON CONFLICT(source) DO UPDATE SET root=excluded.root, updated=excluded.updated",
-            params![source, text_path(&logical)?],
+            params![source, path_param(&logical)],
         )?;
     }
     status(

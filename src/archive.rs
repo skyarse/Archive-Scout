@@ -33,8 +33,11 @@ impl ArchiveFormat {
 }
 
 pub fn detect_archive(path: &Path) -> Option<ArchiveFormat> {
-    let lower = path.file_name()?.to_str()?.to_ascii_lowercase();
-    let has = |suffix: &str| lower.len() > suffix.len() && lower.ends_with(suffix);
+    let name = path.file_name()?.as_encoded_bytes();
+    let has = |suffix: &str| {
+        name.len() > suffix.len()
+            && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+    };
     if has(".tar.gz") || has(".tgz") {
         Some(ArchiveFormat::TarGz)
     } else if has(".tar.bz2") || has(".tbz2") || has(".tbz") {

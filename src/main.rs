@@ -30,6 +30,14 @@ const MAX_SCANS: usize = 3;
 type SearchResult = Result<(Vec<Hit>, bool)>;
 type Request = (u64, String, SearchScope, i64);
 
+fn path_tooltip(path: &Path, display: &str) -> String {
+    if path.to_str().is_none() {
+        format!("{display}\nИсходный путь не в UTF-8: {path:?}")
+    } else {
+        display.to_owned()
+    }
+}
+
 fn main() {
     let arguments: Vec<_> = std::env::args_os().collect();
     if let Some(mode) = arguments.get(1).and_then(|mode| mode.to_str()) {
@@ -175,7 +183,7 @@ struct App {
     filter_all: gtk::ToggleButton,
     filter_files: gtk::ToggleButton,
     filter_archives: gtk::ToggleButton,
-    archive_filter: RefCell<Option<String>>,
+    archive_filter: RefCell<Option<PathBuf>>,
     archive_chip: gtk::Button,
     drives: RefCell<Vec<Drive>>,
     device_status: gtk::Button,
@@ -468,22 +476,17 @@ impl App {
     }
 
     fn browse_archive(&self, path: &Path) {
-        let Some(path_text) = path.to_str() else {
-            self.failure(
-                "Не удалось открыть архив",
-                "Путь архива не представлен в UTF-8",
-            );
-            return;
-        };
-        self.archive_filter.replace(Some(path_text.to_owned()));
-        let name = path
+        self.archive_filter.replace(Some(path.to_owned()));
+        let display = archive_search::display_path(path);
+        let path_text = display.as_ref();
+        let name = Path::new(path_text)
             .file_name()
             .and_then(|v| v.to_str())
             .unwrap_or(path_text);
         self.archive_chip.set_label(&format!("{name}  ×"));
         self.archive_chip.set_tooltip_text(Some(&format!(
-            "{path_text}
-Убрать фильтр по архиву"
+            "{}\nУбрать фильтр по архиву",
+            path_tooltip(path, path_text)
         )));
         self.archive_chip.set_visible(true);
         self.filter_archives.set_active(true);
@@ -813,7 +816,7 @@ impl App {
         let archive_format = hit
             .as_ref()
             .filter(|hit| hit.is_file())
-            .and_then(|hit| archive_search::detect_archive(Path::new(&hit.archive)));
+            .and_then(|hit| archive_search::detect_archive(&hit.archive));
         self.reveal.set_label(if is_file {
             "Показать файл в Dolphin"
         } else {
@@ -854,7 +857,7 @@ impl App {
     }
 
     async fn open_regular_file(&self, hit: Hit) -> Result<()> {
-        let path = archive_search::open_target(Path::new(&hit.archive))?;
+        let path = archive_search::open_target(&hit.archive)?;
         open_file(&path).await?;
         Ok(())
     }
@@ -1232,19 +1235,28 @@ fn result_column(view: &gtk::ColumnView, title: &str, file: bool) {
         if !file {
             name.remove_css_class("heading");
         }
+        let display = archive_search::display_path(&hit.archive);
+        let disk_path = Path::new(display.as_ref());
+        let legacy = hit.archive.to_str().is_none();
         if file {
-            let path = Path::new(if is_file { &hit.archive } else { &hit.member });
+            let path = if is_file {
+                disk_path
+            } else {
+                Path::new(&hit.member)
+            };
             name.set_text(
                 path.file_name()
                     .and_then(|v| v.to_str())
                     .unwrap_or_default(),
             );
-            let sub = if is_file {
+            let sub = if is_file && legacy {
+                "На диске · путь не в UTF-8".to_owned()
+            } else if is_file {
                 "На диске".to_owned()
             } else {
                 let parent = path.parent().and_then(|v| v.to_str()).unwrap_or_default();
                 if parent.is_empty() {
-                    match archive_search::detect_archive(Path::new(&hit.archive)) {
+                    match archive_search::detect_archive(&hit.archive) {
                         Some(format) => format!("В корне {}", format.label()),
                         None => "В корне архива".to_owned(),
                     }
@@ -1253,9 +1265,12 @@ fn result_column(view: &gtk::ColumnView, title: &str, file: bool) {
                 }
             };
             location.set_text(&sub);
-            cell.set_tooltip_text(Some(&path.display().to_string()));
+            if is_file {
+                cell.set_tooltip_text(Some(&path_tooltip(&hit.archive, &display)));
+            } else {
+                cell.set_tooltip_text(Some(&hit.member));
+            }
         } else {
-            let disk_path = Path::new(&hit.archive);
             let parent_dir = disk_path.parent().unwrap_or(Path::new("/"));
             let title = if is_file {
                 parent_dir
@@ -1285,14 +1300,19 @@ fn result_column(view: &gtk::ColumnView, title: &str, file: bool) {
             } else {
                 rel_parent
             };
+            let mut description = String::new();
             if hit.state != ONLINE {
-                location.set_text(&format!("{} · {shown}", status_text(hit.state)));
-            } else {
-                location.set_text(shown);
+                description.push_str(status_text(hit.state));
+                description.push_str(" · ");
             }
+            if legacy && !is_file {
+                description.push_str("Путь не в UTF-8 · ");
+            }
+            description.push_str(shown);
+            location.set_text(&description);
             cell.set_tooltip_text(Some(&format!(
                 "{}{}",
-                disk_path.display(),
+                path_tooltip(&hit.archive, &display),
                 if hit.detail.is_empty() {
                     String::new()
                 } else {
@@ -1840,7 +1860,7 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
         move |_| {
             if let Some(app) = app.upgrade() {
                 if let Some(hit) = app.selected_hit().filter(Hit::is_file) {
-                    app.browse_archive(Path::new(&hit.archive));
+                    app.browse_archive(&hit.archive);
                 } else {
                     save_dialog(&app);
                 }
@@ -2179,6 +2199,23 @@ mod tests {
         app.selection.set_selected(0);
         assert!(app.extract.get_visible());
         assert_eq!(app.extract.label().as_deref(), Some("Содержимое ZIP"));
+        use std::os::unix::ffi::OsStrExt;
+        let legacy = folder.join(std::ffi::OsStr::from_bytes(b"\xee\xf2\xf7\xb8\xf2.zip"));
+        fs::rename(folder.join("documents.zip"), &legacy)?;
+        archive_search::scan(&mut archive_db, id, None, &heartbeat)?;
+        app.search.set_text("отчет.zip");
+        wait_until(|| {
+            app.hits.n_items() == 1
+                && app.rendered.get() == app.generation.get()
+                && first_member().as_deref() == Some("отчёт.zip")
+        });
+        app.selection.set_selected(0);
+        assert_eq!(app.selected_hit().unwrap().archive, legacy);
+        app.extract.emit_clicked();
+        wait_until(|| app.hits.n_items() == 5 && app.rendered.get() == app.generation.get());
+        assert_eq!(app.archive_chip.label().as_deref(), Some("отчёт.zip  ×"));
+        app.archive_chip.emit_clicked();
+
         app.filter_all.set_active(true);
         app.search.set_text("документы/тест");
         wait_until(|| {
