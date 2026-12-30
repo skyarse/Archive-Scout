@@ -236,20 +236,21 @@ fn search_worker(
     let (input, requests) = mpsc::channel::<Request>();
     let (results, output) = mpsc::channel();
     std::thread::spawn(move || {
-        let db = archive_search::database(&database);
+        let mut db = archive_search::database(&database);
         while let Ok(mut request) = requests.recv() {
             for newer in requests.try_iter() {
                 request = newer;
             }
             let (generation, query, scope, offset) = request;
-            let result = match &db {
+            let result = match &mut db {
                 Ok(db) => {
                     let latest = Arc::clone(&latest);
                     db.progress_handler(
                         2000,
                         Some(move || latest.load(Ordering::Relaxed) != generation),
-                    );
-                    archive_search::search_scoped(db, &query, &scope, offset)
+                    )
+                    .map_err(anyhow::Error::from)
+                    .and_then(|()| archive_search::search_scoped(db, &query, &scope, offset))
                 }
                 Err(error) => Err(anyhow::anyhow!("{error:#}")),
             };

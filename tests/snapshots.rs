@@ -401,8 +401,8 @@ fn imports_old_snapshots_once_and_filters_beyond_the_first_page() -> anyhow::Res
         .map_err(Error::from_boxed)?;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].path, Path::new("2025/Отчёт.PDF"));
-    let reader = Store::reader(&target).map_err(Error::from_boxed)?;
-    reader.cancel_when(|| true);
+    let mut reader = Store::reader(&target).map_err(Error::from_boxed)?;
+    reader.cancel_when(|| true)?;
     let interrupted = reader.filtered_rows(latest.id, None, None, Sort::Size, 0, "*.txt");
     let error = interrupted.unwrap_err();
     assert_eq!(
@@ -412,7 +412,7 @@ fn imports_old_snapshots_once_and_filters_beyond_the_first_page() -> anyhow::Res
             .sqlite_error_code(),
         Some(rusqlite::ErrorCode::OperationInterrupted)
     );
-    reader.cancel_when(|| false);
+    reader.cancel_when(|| false)?;
     assert!(
         !reader
             .filtered_rows(latest.id, None, None, Sort::Size, 0, "*.txt")
