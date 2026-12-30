@@ -57,7 +57,7 @@ jobs:
           fi
           cargo test --locked --bin archive-search wayland_results_and_offline_actions -- --ignored
       - name: Save application previews
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: archive-scout-previews
           path: ${{ runner.temp }}/archive-scout-previews/*.png
