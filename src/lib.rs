@@ -611,13 +611,13 @@ fn flush_files(
     db: &mut Connection,
     source: i64,
     pending: &mut Vec<(PathBuf, String, String)>,
-    mut seen: Option<&mut IdBitSet>,
+    seen: Option<&mut IdBitSet>,
 ) -> Result<()> {
     if pending.is_empty() {
         return Ok(());
     }
     let transaction = db.transaction()?;
-    if let Some(seen) = seen.as_deref_mut() {
+    if let Some(seen) = seen {
         let mut insert = transaction.prepare(
             "INSERT INTO files(source, path, rel_path, folded) VALUES (?, ?, ?, ?)
              ON CONFLICT(source, path) DO UPDATE SET rel_path=excluded.rel_path, folded=excluded.folded
@@ -669,15 +669,15 @@ fn scan_source(
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let mounts = read_mounts()?;
-    if let Some(saved) = &saved_mount {
-        if !mounts.iter().any(|mount| &mount.signature == saved) {
-            return status(
-                db,
-                source,
-                OFFLINE,
-                "Накопитель или сетевая папка отключены",
-            );
-        }
+    if let Some(saved) = &saved_mount
+        && !mounts.iter().any(|mount| &mount.signature == saved)
+    {
+        return status(
+            db,
+            source,
+            OFFLINE,
+            "Накопитель или сетевая папка отключены",
+        );
     }
     let root = resolve(Path::new(&path), prefix);
     let (logical, physical) = match root {

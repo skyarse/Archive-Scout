@@ -257,22 +257,21 @@ pub fn render_devices(app: &Rc<App>) {
         );
         info.set_ellipsize(gtk::pango::EllipsizeMode::End);
         body.append(&info);
-        if let Some(first) = drive.volumes.first() {
-            if drive.volumes.iter().all(|v| v.device == first.device) {
-                if let Some(space) = first.space.as_ref().filter(|s| s.total > 0) {
-                    let bar = gtk::ProgressBar::new();
-                    bar.add_css_class("size-bar");
-                    bar.set_fraction(
-                        space.total.saturating_sub(space.available) as f64 / space.total as f64,
-                    );
-                    bar.set_tooltip_text(Some(&format!(
-                        "Свободно {} из {}",
-                        glib::format_size(space.available),
-                        glib::format_size(space.total)
-                    )));
-                    body.append(&bar);
-                }
-            }
+        if let Some(first) = drive.volumes.first()
+            && drive.volumes.iter().all(|v| v.device == first.device)
+            && let Some(space) = first.space.as_ref().filter(|s| s.total > 0)
+        {
+            let bar = gtk::ProgressBar::new();
+            bar.add_css_class("size-bar");
+            bar.set_fraction(
+                space.total.saturating_sub(space.available) as f64 / space.total as f64,
+            );
+            bar.set_tooltip_text(Some(&format!(
+                "Свободно {} из {}",
+                glib::format_size(space.available),
+                glib::format_size(space.total)
+            )));
+            body.append(&bar);
         }
         let pick = gtk::Button::builder().child(&body).build();
         pick.add_css_class("flat");

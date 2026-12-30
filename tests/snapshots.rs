@@ -203,7 +203,7 @@ fn unreadable_subtree_never_replaces_success() {
 
     let blocked = fixture.root().join("secret");
     fixture.write("visible/file.bin", 24 * 1024);
-    fs::set_permissions(&blocked, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o0)).unwrap();
     let incomplete = store.scan(&source, None, &flag, |_| {});
     fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(incomplete.unwrap().skipped, 1);
@@ -337,7 +337,7 @@ fn two_partial_scans_only_compare_covered_entries() {
     let source = store.sources().unwrap().remove(0);
     let flag = AtomicBool::new(false);
 
-    fs::set_permissions(&hidden, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o0)).unwrap();
     let first = store.scan(&source, None, &flag, |_| {});
     fixture.write("readable/changed.bin", 24 * 1024);
     let second = store.scan(&source, None, &flag, |_| {});
