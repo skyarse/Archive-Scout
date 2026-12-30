@@ -131,8 +131,11 @@ impl Store {
         Ok(Self { db })
     }
 
-    pub fn cancel_when(&self, stale: impl FnMut() -> bool + Send + 'static) {
-        self.db.progress_handler(2000, Some(stale));
+    pub fn cancel_when(
+        &mut self,
+        stale: impl FnMut() -> bool + Send + 'static,
+    ) -> rusqlite::Result<()> {
+        self.db.progress_handler(2000, Some(stale))
     }
 
     pub fn sources(&self) -> Result<Vec<Source>> {

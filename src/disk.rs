@@ -68,10 +68,10 @@ pub fn host_path(path: &Path) -> PathBuf {
 }
 
 pub fn selected_path(path: &Path) -> PathBuf {
-    if Path::new("/.flatpak-info").exists() {
-        if let Ok(relative) = path.strip_prefix(HOST_ROOT) {
-            return Path::new("/").join(relative);
-        }
+    if Path::new("/.flatpak-info").exists()
+        && let Ok(relative) = path.strip_prefix(HOST_ROOT)
+    {
+        return Path::new("/").join(relative);
     }
     path.to_path_buf()
 }
@@ -140,19 +140,18 @@ pub fn disks() -> io::Result<Vec<Disk>> {
             continue;
         }
         let path = selected_path(&mount.point);
-        if let Ok(root) = Root::open(&path) {
-            if root.stat.stx_mnt_id == mount.id
-                && !disks.iter().any(|disk: &Disk| disk.path == path)
-            {
-                disks.push(Disk {
-                    path,
-                    device: mount.device,
-                    kind: mount.kind,
-                    inside: mount.inside,
-                    mount_id: mount.id,
-                    space: root.space().ok(),
-                });
-            }
+        if let Ok(root) = Root::open(&path)
+            && root.stat.stx_mnt_id == mount.id
+            && !disks.iter().any(|disk: &Disk| disk.path == path)
+        {
+            disks.push(Disk {
+                path,
+                device: mount.device,
+                kind: mount.kind,
+                inside: mount.inside,
+                mount_id: mount.id,
+                space: root.space().ok(),
+            });
         }
     }
     disks.sort_by(|left, right| left.path.cmp(&right.path));
@@ -178,12 +177,11 @@ fn backing(sys: &Path, name: &str) -> String {
 
 fn physical(sys: &Path, name: &str) -> String {
     let path = sys.join(name);
-    if path.join("partition").exists() {
-        if let Ok(real) = fs::canonicalize(&path) {
-            if let Some(parent) = real.parent().and_then(Path::file_name) {
-                return parent.to_string_lossy().into_owned();
-            }
-        }
+    if path.join("partition").exists()
+        && let Ok(real) = fs::canonicalize(&path)
+        && let Some(parent) = real.parent().and_then(Path::file_name)
+    {
+        return parent.to_string_lossy().into_owned();
     }
     name.to_owned()
 }

@@ -662,8 +662,8 @@ impl SpaceView {
             if latest.load(Ordering::Relaxed) != request {
                 return;
             }
-            let rows = Store::reader(&database).and_then(|store| {
-                store.cancel_when(move || latest.load(Ordering::Relaxed) != request);
+            let rows = Store::reader(&database).and_then(|mut store| {
+                store.cancel_when(move || latest.load(Ordering::Relaxed) != request)?;
                 store.filtered_rows(current.id, previous, folder.as_deref(), sort, page, &search)
             });
             let _ = send.send(rows);

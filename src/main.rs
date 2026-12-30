@@ -236,20 +236,21 @@ fn search_worker(
     let (input, requests) = mpsc::channel::<Request>();
     let (results, output) = mpsc::channel();
     std::thread::spawn(move || {
-        let db = archive_search::database(&database);
+        let mut db = archive_search::database(&database);
         while let Ok(mut request) = requests.recv() {
             for newer in requests.try_iter() {
                 request = newer;
             }
             let (generation, query, scope, offset) = request;
-            let result = match &db {
+            let result = match &mut db {
                 Ok(db) => {
                     let latest = Arc::clone(&latest);
                     db.progress_handler(
                         2000,
                         Some(move || latest.load(Ordering::Relaxed) != generation),
-                    );
-                    archive_search::search_scoped(db, &query, &scope, offset)
+                    )
+                    .map_err(anyhow::Error::from)
+                    .and_then(|()| archive_search::search_scoped(db, &query, &scope, offset))
                 }
                 Err(error) => Err(anyhow::anyhow!("{error:#}")),
             };
@@ -1677,14 +1678,12 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
     app.pages.connect_visible_child_name_notify({
         let app = Rc::downgrade(&app);
         move |pages| {
-            if let Some(app) = app.upgrade() {
-                if pages.visible_child_name().as_deref() == Some("space")
-                    && app.selected_source().is_none()
-                {
-                    if let Some(row) = app.source_list.row_at_index(1) {
-                        app.source_list.select_row(Some(&row));
-                    }
-                }
+            if let Some(app) = app.upgrade()
+                && pages.visible_child_name().as_deref() == Some("space")
+                && app.selected_source().is_none()
+                && let Some(row) = app.source_list.row_at_index(1)
+            {
+                app.source_list.select_row(Some(&row));
             }
         }
     });
@@ -1692,21 +1691,23 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
     keys.connect_key_pressed({
         let app = Rc::downgrade(&app);
         move |_, key, _, state| {
-            if key == gtk::gdk::Key::o && state.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
-                if let Some(app) = app.upgrade().filter(|app| app.source_list.is_sensitive()) {
-                    add_folder(&app);
-                    return glib::Propagation::Stop;
-                }
+            if key == gtk::gdk::Key::o
+                && state.contains(gtk::gdk::ModifierType::CONTROL_MASK)
+                && let Some(app) = app.upgrade().filter(|app| app.source_list.is_sensitive())
+            {
+                add_folder(&app);
+                return glib::Propagation::Stop;
             }
-            if key == gtk::gdk::Key::f && state.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
-                if let Some(app) = app.upgrade() {
-                    if app.pages.visible_child_name().as_deref() == Some("space") {
-                        app.space.focus_search();
-                    } else {
-                        let _ = app.search.grab_focus();
-                    }
-                    return glib::Propagation::Stop;
+            if key == gtk::gdk::Key::f
+                && state.contains(gtk::gdk::ModifierType::CONTROL_MASK)
+                && let Some(app) = app.upgrade()
+            {
+                if app.pages.visible_child_name().as_deref() == Some("space") {
+                    app.space.focus_search();
+                } else {
+                    let _ = app.search.grab_focus();
                 }
+                return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
         }
@@ -1848,10 +1849,10 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
     app.open.connect_clicked({
         let app = Rc::downgrade(&app);
         move |_| {
-            if let Some(app) = app.upgrade() {
-                if let Some(hit) = app.selected_hit() {
-                    app.action(hit, None);
-                }
+            if let Some(app) = app.upgrade()
+                && let Some(hit) = app.selected_hit()
+            {
+                app.action(hit, None);
             }
         }
     });
@@ -1872,10 +1873,10 @@ fn create_window(application: &gtk::Application) -> Result<Rc<App>> {
         move |_, position| {
             if let Some(app) = app.upgrade() {
                 app.selection.set_selected(position);
-                if app.open.is_sensitive() {
-                    if let Some(hit) = app.selected_hit() {
-                        app.action(hit, None);
-                    }
+                if app.open.is_sensitive()
+                    && let Some(hit) = app.selected_hit()
+                {
+                    app.action(hit, None);
                 }
             }
         }
@@ -1944,10 +1945,10 @@ mod tests {
     ) -> Option<T> {
         let mut queue = VecDeque::from([root.as_ref().clone()]);
         while let Some(next) = queue.pop_front() {
-            if let Ok(typed) = next.clone().downcast::<T>() {
-                if matches(&typed) {
-                    return Some(typed);
-                }
+            if let Ok(typed) = next.clone().downcast::<T>()
+                && matches(&typed)
+            {
+                return Some(typed);
             }
             let mut child = next.first_child();
             while let Some(current) = child {

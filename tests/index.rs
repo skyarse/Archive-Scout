@@ -276,7 +276,7 @@ fn partial_scan_only_preserves_unreadable_subtree() -> Result<()> {
     let beat = temp.path().join("beat");
     scan(&mut db, id, None, &beat)?;
     fs::remove_file(removed)?;
-    fs::set_permissions(&hidden, fs::Permissions::from_mode(0))?;
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o0))?;
     let denied = fs::read_dir(&hidden).is_err();
     scan(&mut db, id, None, &beat)?;
     fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700))?;
@@ -478,7 +478,7 @@ fn unified_search_indexes_regular_files_alongside_archives_and_respects_filters(
 
     // Partial scan preserves regular files in unreadable subtrees while pruning deleted files.
     fs::remove_file(nested.join("Отчёт.pdf"))?;
-    fs::set_permissions(&blocked, fs::Permissions::from_mode(0))?;
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o0))?;
     let denied = fs::read_dir(&blocked).is_err();
     scan(&mut db, root_id, None, &heartbeat)?;
     scan(&mut db, nested_id, None, &heartbeat)?;

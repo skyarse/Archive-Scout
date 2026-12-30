@@ -142,7 +142,7 @@ pub fn search_scoped(
                     Some(root.join(relative))
                 })
                 .unwrap_or_else(|| archive.clone());
-            filters.push(format!("a.path={}", bind(path_key(&path).into())));
+            filters.push(format!("a.path={}", bind(path_key(&path).try_into()?)));
         }
         for word in &query.words {
             let needle = bind(word.clone().into());

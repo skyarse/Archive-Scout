@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use rusqlite::types::{ToSqlOutput, ValueRef};
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -108,10 +108,6 @@ fn path_key(path: &Path) -> ValueRef<'_> {
         Some(text) => ValueRef::Text(text.as_bytes()),
         None => ValueRef::Blob(path.as_os_str().as_bytes()),
     }
-}
-
-fn path_param(path: &Path) -> ToSqlOutput<'_> {
-    ToSqlOutput::Borrowed(path_key(path))
 }
 
 fn read_path(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<PathBuf> {
@@ -546,7 +542,7 @@ fn index_archive(
     previous: Option<&(i64, String, String)>,
     heartbeat: &Heartbeat,
 ) -> Result<()> {
-    let path = path_param(logical);
+    let path = path_key(logical);
     let current = fingerprint(&fs::symlink_metadata(physical)?);
     if let Some((_, stamp, error)) = previous
         && *stamp == current
@@ -601,33 +597,35 @@ pub fn scan(
     heartbeat: &Path,
 ) -> Result<()> {
     let sql_progress = Heartbeat::new(heartbeat);
-    db.progress_handler(10_000, Some(move || sql_progress.pulse().is_err()));
+    db.progress_handler(10_000, Some(move || sql_progress.pulse().is_err()))?;
     let result = scan_source(db, source, prefix, heartbeat);
-    db.progress_handler(0, None::<fn() -> bool>);
-    result
+    let cleanup = db.progress_handler(0, None::<fn() -> bool>);
+    result?;
+    cleanup?;
+    Ok(())
 }
 
 fn flush_files(
     db: &mut Connection,
     source: i64,
     pending: &mut Vec<(PathBuf, String, String)>,
-    mut seen: Option<&mut IdBitSet>,
+    seen: Option<&mut IdBitSet>,
 ) -> Result<()> {
     if pending.is_empty() {
         return Ok(());
     }
     let transaction = db.transaction()?;
-    if let Some(seen) = seen.as_deref_mut() {
+    if let Some(seen) = seen {
         let mut insert = transaction.prepare(
             "INSERT INTO files(source, path, rel_path, folded) VALUES (?, ?, ?, ?)
              ON CONFLICT(source, path) DO UPDATE SET rel_path=excluded.rel_path, folded=excluded.folded
              RETURNING id",
         )?;
         for (path, rel_path, folded) in pending.drain(..) {
-            let id: i64 = insert.query_row(
-                params![source, path_param(&path), rel_path, folded],
-                |row| row.get(0),
-            )?;
+            let id: i64 = insert
+                .query_row(params![source, path_key(&path), rel_path, folded], |row| {
+                    row.get(0)
+                })?;
             seen.insert(id);
         }
     } else {
@@ -636,7 +634,7 @@ fn flush_files(
              ON CONFLICT(source, path) DO UPDATE SET rel_path=excluded.rel_path, folded=excluded.folded",
         )?;
         for (path, rel_path, folded) in pending.drain(..) {
-            insert.execute(params![source, path_param(&path), rel_path, folded])?;
+            insert.execute(params![source, path_key(&path), rel_path, folded])?;
         }
     }
     transaction.commit()?;
@@ -651,7 +649,7 @@ fn lookup_file(
     let mut query =
         db.prepare_cached("SELECT id, rel_path FROM files WHERE source=? AND path=?")?;
     query
-        .query_row(params![source, path_param(path)], |row| {
+        .query_row(params![source, path_key(path)], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })
         .optional()
@@ -669,15 +667,15 @@ fn scan_source(
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let mounts = read_mounts()?;
-    if let Some(saved) = &saved_mount {
-        if !mounts.iter().any(|mount| &mount.signature == saved) {
-            return status(
-                db,
-                source,
-                OFFLINE,
-                "Накопитель или сетевая папка отключены",
-            );
-        }
+    if let Some(saved) = &saved_mount
+        && !mounts.iter().any(|mount| &mount.signature == saved)
+    {
+        return status(
+            db,
+            source,
+            OFFLINE,
+            "Накопитель или сетевая папка отключены",
+        );
     }
     let root = resolve(Path::new(&path), prefix);
     let (logical, physical) = match root {
@@ -907,7 +905,7 @@ fn scan_source(
         transaction.execute(
             "INSERT INTO last_scan(source,root,updated) VALUES (?,?,unixepoch())
          ON CONFLICT(source) DO UPDATE SET root=excluded.root, updated=excluded.updated",
-            params![source, path_param(&logical)],
+            params![source, path_key(&logical)],
         )?;
     }
     status(
