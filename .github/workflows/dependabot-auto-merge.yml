@@ -13,6 +13,6 @@ permissions:
 
 jobs:
   auto-merge:
-    uses: skyarse/ci-workflows/.github/workflows/dependabot-auto-merge.yml@86c961aa96e76f0436680523042809db98ce19da # v1.0.1
+    uses: skyarse/ci-workflows/.github/workflows/dependabot-auto-merge.yml@174745a0f540424747676ab57584236d6b623a5f # v1.1.0
     with:
       required-checks: 'tests,security / scan'
