@@ -11,4 +11,4 @@ permissions:
 
 jobs:
   sync:
-    uses: skyarse/ci-workflows/.github/workflows/sync-main-to-dev.yml@174745a0f540424747676ab57584236d6b623a5f # v1.1.0
+    uses: skyarse/ci-workflows/.github/workflows/sync-main-to-dev.yml@433a7339f73674c4f7c8c080ca81633c109f0a57
