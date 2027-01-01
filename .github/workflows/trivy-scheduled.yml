@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   audit:
-    uses: skyarse/ci-workflows/.github/workflows/trivy-scheduled.yml@174745a0f540424747676ab57584236d6b623a5f # v1.1.0
+    uses: skyarse/ci-workflows/.github/workflows/trivy-scheduled.yml@7cc365c77dd654e740cdff53b854055780722b17
     with:
       tag: ${{ inputs.tag || '' }}
       scan-appimage: true
