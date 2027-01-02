@@ -14,6 +14,6 @@ jobs:
       pull-requests: write
       checks: read
       statuses: read
-    uses: skyarse/ci-workflows/.github/workflows/dependabot-auto-merge.yml@16115b17ea4087f8e3c58d702e1390e8643d17d6
+    uses: skyarse/ci-workflows/.github/workflows/dependabot-auto-merge.yml@96a4216e458103c6ef326a2234dbf0c73fa4dc57
     with:
       required-checks: 'tests,security / scan'

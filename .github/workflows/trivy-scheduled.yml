@@ -24,7 +24,7 @@ jobs:
       contents: read
       issues: write
       security-events: write
-    uses: skyarse/ci-workflows/.github/workflows/trivy-scheduled.yml@d46b91cd7b1bcbd0db7476f2113a5d636cb97352
+    uses: skyarse/ci-workflows/.github/workflows/trivy-scheduled.yml@96a4216e458103c6ef326a2234dbf0c73fa4dc57
     with:
       recovery: ${{ github.event.schedule == '39 4 * * *' }}
       tag: ${{ inputs.tag || '' }}
