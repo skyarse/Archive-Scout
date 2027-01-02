@@ -151,7 +151,7 @@ jobs:
       sarif-category: archive-scout-packages
 
   publish:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && !contains(github.event.head_commit.message, '[skip release]')
     needs: [build, security]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
